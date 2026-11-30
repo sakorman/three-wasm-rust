@@ -1172,43 +1172,43 @@ pub fn gaussian_tile_bins(
     validate_candidate_indices(centers.len() / 2, indices)?;
     let (columns, rows) = tile_dimensions(width, height, tile_size)?;
     let tile_count = columns * rows;
-    let mut ranges = Vec::with_capacity(indices.len());
+    // First and last tile of each rectangle in row-major order, with an exclusive end.
+    // Empty ranges represent candidates outside the viewport or with zero area.
+    let mut ranges = vec![0..0; indices.len()];
     let mut counts = vec![0_usize; tile_count];
     let mut reference_count = 0_usize;
-    for &id in indices {
+    for (&id, range) in indices.iter().zip(&mut ranges) {
         let offset = id as usize * 2;
-        let range = match (
-            tile_axis_range(
-                centers[offset],
-                half_extents[offset],
-                width,
-                tile_size,
-                columns,
-            ),
-            tile_axis_range(
-                centers[offset + 1],
-                half_extents[offset + 1],
-                height,
-                tile_size,
-                rows,
-            ),
-        ) {
-            (Some((x0, x1)), Some((y0, y1))) => Some((x0, x1, y0, y1)),
-            _ => None,
+        let Some((x0, x1)) = tile_axis_range(
+            centers[offset],
+            half_extents[offset],
+            width,
+            tile_size,
+            columns,
+        ) else {
+            continue;
         };
-        if let Some((x0, x1, y0, y1)) = range {
-            let references = (x1 - x0 + 1) * (y1 - y0 + 1);
-            reference_count = reference_count
-                .checked_add(references)
-                .filter(|&count| count <= MAX_TILE_REFERENCES)
-                .ok_or("at most 4000000 Gaussian tile references are supported")?;
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    counts[y * columns + x] += 1;
-                }
+        let Some((y0, y1)) = tile_axis_range(
+            centers[offset + 1],
+            half_extents[offset + 1],
+            height,
+            tile_size,
+            rows,
+        ) else {
+            continue;
+        };
+        let row_width = x1 - x0 + 1;
+        let references = row_width * (y1 - y0 + 1);
+        reference_count = reference_count
+            .checked_add(references)
+            .filter(|&count| count <= MAX_TILE_REFERENCES)
+            .ok_or("at most 4000000 Gaussian tile references are supported")?;
+        *range = y0 * columns + x0..y1 * columns + x1 + 1;
+        for start in range.clone().step_by(columns) {
+            for count in &mut counts[start..start + row_width] {
+                *count += 1;
             }
         }
-        ranges.push(range);
     }
     let mut result = vec![0_u32; tile_count + 1 + reference_count];
     let (offsets, entries) = result.split_at_mut(tile_count + 1);
@@ -1222,13 +1222,15 @@ pub fn gaussian_tile_bins(
     }
     offsets[tile_count] = reference_count as u32;
     for (&id, range) in indices.iter().zip(ranges) {
-        if let Some((x0, x1, y0, y1)) = range {
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    let tile = y * columns + x;
-                    entries[cursors[tile]] = id;
-                    cursors[tile] += 1;
-                }
+        if range.is_empty() {
+            continue;
+        }
+        // Whole rows contribute multiples of columns to the linear span.
+        let row_width = (range.len() - 1) % columns + 1;
+        for start in range.step_by(columns) {
+            for cursor in &mut cursors[start..start + row_width] {
+                entries[*cursor] = id;
+                *cursor += 1;
             }
         }
     }

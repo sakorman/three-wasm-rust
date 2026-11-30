@@ -2,6 +2,12 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-11-30 · 压缩高斯分箱的候选范围表
+
+- 每个候选的矩形覆盖范围只保存按行编号的两个端点，空区间表示未命中。WASM32 上每项从 20 字节降为 8 字节。写入阶段按网格列数还原行宽，保留瓦片内的候选顺序。
+- 100 万候选中仅 1,000 个命中时，分箱后的 WASM 线性内存容量从 39.44 MiB 降至 28.00 MiB，全部命中时从 43.31 MiB 降至 31.88 MiB。另一个 4 候选、400 万引用的对照前后均为 24.13 MiB。三个合成场景分别在独立 Node 进程中测量，每组前后输出的偏移、ID 及 SHA-256 均一致。构建 WASM 后运行 `npx tsx tests/benchmarks/gaussian-tile-memory.ts sparse` 可复测，另两个参数为 `visible` 和 `overlap`。
+- Chromium 对照场景有 1,124 个可见像素，瓦片绘制与全屏绘制逐通道相同。按有效投影数分配存储的另一种做法见 [gsplat 的 CUDA 实现（Apache-2.0）](https://github.com/nerfstudio-project/gsplat/blob/2d1cb505a63365f7211cac5f648a376b0699b2d0/gsplat/cuda/csrc/ProjectionEWA3DGSPacked.cu)。分层瓦片和有界批次见 [HiGS](https://arxiv.org/abs/2611.31918)。
+
 ## 2026-11-27 · 减少高斯瓦片分箱的临时内存
 
 - 分箱时直接将偏移和高斯 ID 写入返回数组，瓦片计数表复用为写入游标，省去临时 ID 表及末尾的整表复制。
