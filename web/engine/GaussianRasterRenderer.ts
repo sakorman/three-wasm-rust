@@ -175,9 +175,11 @@ export class GaussianRasterRenderer {
   }
 
   draw(options: GaussianRasterDrawOptions): void {
-    this.withDraw(options, (upload) => {
+    const count = this.uploads.recordCount;
+    this.withDraw(options, count, () => {
       this.bindAttributes(0);
-      this.gl.drawArraysInstanced(this.gl.TRIANGLES, 0, 6, upload.recordCount);
+      this.gl.drawArraysInstanced(this.gl.TRIANGLES, 0, 6, count);
+      return count;
     });
   }
 
@@ -189,7 +191,7 @@ export class GaussianRasterRenderer {
     if (tiles.columns !== Math.ceil(options.width / tiles.tileSize) || tiles.rows !== Math.ceil(options.height / tiles.tileSize)) {
       throw new Error('Gaussian raster tile grid does not match the draw viewport');
     }
-    return this.withDraw(options, (_, callerScissor) => {
+    return this.withDraw(options, tiles.referenceCount, callerScissor => {
       this.gl.enable(this.gl.SCISSOR_TEST);
       let references = 0;
       this.uploads.forEachTileBatch((column, row, tileSize, firstLocalId, count) => {
@@ -210,12 +212,13 @@ export class GaussianRasterRenderer {
     });
   }
 
-  private withDraw<T>(options: GaussianRasterDrawOptions,
-    draw: (upload: GaussianUploadBufferSnapshot, callerScissor: Int32Array | undefined) => T): T {
+  private withDraw(options: GaussianRasterDrawOptions, referenceCount: number,
+    draw: (callerScissor: Int32Array | undefined) => number): number {
     this.validateDrawOptions(options);
     if (this.error) throw this.error;
     const state = this.state, upload = this.uploads.snapshot();
     if (!state || !upload) throw new Error('Gaussian raster GPU resources are unavailable');
+    if (referenceCount === 0) return 0;
     const previousProgram = this.gl.getParameter(this.gl.CURRENT_PROGRAM) as WebGLProgram | null;
     const previousVao = this.gl.getParameter(this.gl.VERTEX_ARRAY_BINDING) as WebGLVertexArrayObject | null;
     const previousArrayBuffer = this.gl.getParameter(this.gl.ARRAY_BUFFER_BINDING) as WebGLBuffer | null;
@@ -254,7 +257,7 @@ export class GaussianRasterRenderer {
       this.gl.uniform2f(state.viewport, options.width, options.height);
       this.gl.uniform1f(state.cutoff, options.cutoff);
       this.gl.uniform1i(state.applyClip, options.applyClip === false ? 0 : 1);
-      return draw(upload, scissor ? previousScissor : undefined);
+      return draw(scissor ? previousScissor : undefined);
     } finally {
       this.gl.useProgram(previousProgram);
       this.gl.bindVertexArray(previousVao);
