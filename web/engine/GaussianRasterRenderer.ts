@@ -192,22 +192,21 @@ export class GaussianRasterRenderer {
       throw new Error('Gaussian raster tile grid does not match the draw viewport');
     }
     return this.withDraw(options, tiles.referenceCount, callerScissor => {
+      const left = callerScissor ? Math.max(0, callerScissor[0]) : 0;
+      const bottom = callerScissor ? Math.max(0, callerScissor[1]) : 0;
+      const right = callerScissor ? Math.min(options.width, callerScissor[0] + callerScissor[2]) : options.width;
+      const top = callerScissor ? Math.min(options.height, callerScissor[1] + callerScissor[3]) : options.height;
       this.gl.enable(this.gl.SCISSOR_TEST);
       let references = 0;
       this.uploads.forEachTileBatch((column, row, tileSize, firstLocalId, count) => {
         const x = column * tileSize, y = row * tileSize;
-        const left = callerScissor ? Math.max(x, callerScissor[0]) : x;
-        const bottom = callerScissor ? Math.max(y, callerScissor[1]) : y;
-        const right = Math.min(x + tileSize, options.width,
-          callerScissor ? callerScissor[0] + callerScissor[2] : options.width);
-        const top = Math.min(y + tileSize, options.height,
-          callerScissor ? callerScissor[1] + callerScissor[3] : options.height);
-        if (right <= left || top <= bottom) return;
-        this.gl.scissor(left, bottom, right - left, top - bottom);
+        const tileLeft = Math.max(x, left), tileBottom = Math.max(y, bottom);
+        this.gl.scissor(tileLeft, tileBottom,
+          Math.min(x + tileSize, right) - tileLeft, Math.min(y + tileSize, top) - tileBottom);
         this.bindAttributes(firstLocalId);
         this.gl.drawArraysInstanced(this.gl.TRIANGLES, 0, 6, count);
         references += count;
-      });
+      }, { left, bottom, right, top });
       return references;
     });
   }

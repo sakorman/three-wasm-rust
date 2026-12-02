@@ -2,6 +2,12 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-02 · 跳过裁剪框外的高斯瓦片
+
+- 局部绘制原先会读取整个网格的高斯引用并生成批次，再丢弃裁剪框外的批次。现在先求裁剪框与视口的交集，只读取相交瓦片，边缘瓦片仍按像素裁剪。
+- 在 35×27 视口、3×2 瓦片的 Chromium 用例中，裁剪框覆盖一个完整瓦片时，CPU 批次回调从 6 次降至 1 次，空交集从 6 次降至 0 次。画布和离屏帧缓冲各测试 10 组裁剪设置，瓦片绘制与全屏参考绘制的 RGBA 逐字节相同。本次只计批次，帧耗时尚未测量。复现命令为 `npx playwright test tests/browser/gaussian-scissor.spec.ts`。
+- 相关设计可参见 [gsplat 的 CUDA 瓦片掩码（Apache-2.0）](https://github.com/nerfstudio-project/gsplat/blob/512d366b67073d77ca099ede742683c165dfc23b/gsplat/cuda/csrc/RasterizeToPixels3DGSSerialBatchFwd.cu#L135-L145) 和 [HiGS 的瓦片与批次划分（2026-11-24）](https://arxiv.org/abs/2611.31918)。
+
 ## 2026-12-01 · 跳过空高斯视图的 WebGL 提交
 
 - 全屏绘制没有高斯记录、或瓦片绘制没有引用时，光栅器在完成视口、资源及适用的瓦片网格检查后直接返回。已有记录但瓦片引用为空的视图也会跳过遍历。

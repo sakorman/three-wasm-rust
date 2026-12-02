@@ -40,6 +40,12 @@ for (const offscreen of [false, true]) {
       const difference = (a: Uint8Array, b: Uint8Array) => a.reduce((count, channel, index) => count + Number(channel !== b[index]), 0);
       const nativeDraw = gl.drawArraysInstanced.bind(gl);
       let drawCalls = 0, failNextDraw = false;
+      const visitBatches = renderer.uploads.forEachTileBatch.bind(renderer.uploads);
+      let visitedBatches = 0;
+      renderer.uploads.forEachTileBatch = (callback, ...bounds) => visitBatches((...batch) => {
+        visitedBatches++;
+        callback(...batch);
+      }, ...bounds);
       Object.defineProperty(gl, 'drawArraysInstanced', { value: (...args: Parameters<WebGL2RenderingContext['drawArraysInstanced']>) => {
         drawCalls++; nativeDraw(...args);
         if (failNextDraw) { failNextDraw = false; throw new Error('Injected tile draw failure'); }
@@ -68,7 +74,7 @@ for (const offscreen of [false, true]) {
           const background = pixels();
           renderer.draw(options); const full = pixels();
           configure(enabled, box);
-          const before = readState(); drawCalls = 0;
+          const before = readState(); drawCalls = 0; visitedBatches = 0;
           const references = renderer.drawTiles(options), after = readState(), tiled = pixels();
           let outsideChanges = 0;
           if (enabled) for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
@@ -76,7 +82,7 @@ for (const offscreen of [false, true]) {
             const offset = (y * width + x) * 4;
             if (tiled.subarray(offset, offset + 4).some((v, i) => v !== background[offset + i])) outsideChanges++;
           }
-          return { before, after, expectedCalls: calls, drawCalls, references,
+          return { before, after, expectedCalls: calls, drawCalls, visitedBatches, references,
             differingChannels: difference(full, tiled), outsideChanges, changedChannels: difference(background, full) };
         });
         const box = [7, 5, 15, 14] as const;
@@ -98,6 +104,7 @@ for (const offscreen of [false, true]) {
     await info.attach('gaussian-scissor.json', { path, contentType: 'application/json' });
     expect(result.cases.map((entry) => entry.differingChannels)).toEqual(Array(10).fill(0));
     expect(result.cases.map((entry) => entry.outsideChanges)).toEqual(Array(10).fill(0));
+    expect(result.cases.map(entry => entry.visitedBatches)).toEqual(result.cases.map(entry => entry.expectedCalls));
     for (const entry of result.cases) {
       expect(entry.after).toEqual(entry.before);
       expect(entry.drawCalls).toBe(entry.expectedCalls);

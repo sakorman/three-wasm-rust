@@ -23,7 +23,7 @@ test('empty Gaussian draws skip WebGL state and tile traversal', async ({ page }
       Object.defineProperty(gl, name, { value: (...args: unknown[]) => { calls[name]++; return method(...args); } });
     }
     const batches = renderer.uploads.forEachTileBatch.bind(renderer.uploads);
-    renderer.uploads.forEachTileBatch = callback => { calls.batches++; batches(callback); };
+    renderer.uploads.forEachTileBatch = (...args) => { calls.batches++; batches(...args); };
     const measure = (draw: () => unknown) => {
       for (const key of Object.keys(calls) as (keyof typeof calls)[]) calls[key] = 0;
       draw();

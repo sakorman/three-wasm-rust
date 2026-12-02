@@ -222,31 +222,42 @@ export class GaussianUploadBuffers {
 
   /**
    * Iterates maximal contiguous local-ID runs in row-major tile order.
+   * Optional pixel bounds are half-open and measured from the bottom left.
    *
    * A run is safe for one instanced draw because adjacent GPU records retain their
    * stored blending order. Non-contiguous IDs deliberately remain separate runs.
    */
-  forEachTileBatch(callback: (column: number, row: number, tileSize: number, firstLocalId: number, count: number) => void): void {
+  forEachTileBatch(
+    callback: (column: number, row: number, tileSize: number, firstLocalId: number, count: number) => void,
+    bounds?: { left: number; bottom: number; right: number; top: number },
+  ): void {
     const tiles = this.source?.tiles;
     if (!tiles) throw new Error('Gaussian upload has no tile data');
-    const tileCount = tiles.columns * tiles.rows;
-    const referenceStart = tileCount + 1;
-    for (let tile = 0; tile < tileCount; tile++) {
-      const column = tile % tiles.columns, row = Math.floor(tile / tiles.columns);
-      const begin = tiles.packed[tile], end = tiles.packed[tile + 1];
-      if (begin === end) continue;
-      let firstLocalId = tiles.packed[referenceStart + begin], count = 1;
-      for (let reference = begin + 1; reference < end; reference++) {
-        const localId = tiles.packed[referenceStart + reference];
-        if (localId === firstLocalId + count) {
-          count++;
-          continue;
+    if (bounds && (bounds.right <= bounds.left || bounds.top <= bounds.bottom)) return;
+    const { columns, rows, tileSize, packed } = tiles;
+    const firstColumn = bounds ? Math.max(0, Math.floor(bounds.left / tileSize)) : 0;
+    const endColumn = bounds ? Math.min(columns, Math.ceil(bounds.right / tileSize)) : columns;
+    const firstRow = bounds ? Math.max(0, Math.floor(bounds.bottom / tileSize)) : 0;
+    const endRow = bounds ? Math.min(rows, Math.ceil(bounds.top / tileSize)) : rows;
+    const referenceStart = columns * rows + 1;
+    for (let row = firstRow; row < endRow; row++) {
+      for (let column = firstColumn; column < endColumn; column++) {
+        const tile = row * columns + column;
+        const begin = packed[tile], end = packed[tile + 1];
+        if (begin === end) continue;
+        let firstLocalId = packed[referenceStart + begin], count = 1;
+        for (let reference = begin + 1; reference < end; reference++) {
+          const localId = packed[referenceStart + reference];
+          if (localId === firstLocalId + count) {
+            count++;
+            continue;
+          }
+          callback(column, row, tileSize, firstLocalId, count);
+          firstLocalId = localId;
+          count = 1;
         }
-        callback(column, row, tiles.tileSize, firstLocalId, count);
-        firstLocalId = localId;
-        count = 1;
+        callback(column, row, tileSize, firstLocalId, count);
       }
-      callback(column, row, tiles.tileSize, firstLocalId, count);
     }
   }
 
