@@ -55,7 +55,7 @@ flat in float vClipEnabled;
 flat in vec3 vColor;
 uniform float cutoff;
 uniform bool applyClip;
-out vec4 outputColor;
+layout(location=0) out vec4 outputColor;
 float normalCdf(float value) {
   float t = 1.0 / (1.0 + 0.2316419 * abs(value));
   float tail = 0.39894228 * exp(-0.5 * value * value) * t *
@@ -79,6 +79,7 @@ interface ProgramState {
   cutoff: WebGLUniformLocation;
   applyClip: WebGLUniformLocation;
   maxViewport: Int32Array;
+  indexedBlend: OES_draw_buffers_indexed | null;
 }
 
 function assertDrawOptions({ width, height, cutoff }: GaussianRasterDrawOptions): void {
@@ -249,9 +250,15 @@ export class GaussianRasterRenderer {
       // Opacity is already applied by blending; coverage masks would attenuate it again.
       this.gl.disable(this.gl.SAMPLE_ALPHA_TO_COVERAGE);
       this.gl.disable(this.gl.SAMPLE_COVERAGE);
-      this.gl.enable(this.gl.BLEND);
-      this.gl.blendEquation(this.gl.FUNC_ADD);
-      this.gl.blendFunc(this.gl.ONE, this.gl.ONE_MINUS_SRC_ALPHA);
+      if (state.indexedBlend) {
+        state.indexedBlend.enableiOES(this.gl.BLEND, 0);
+        state.indexedBlend.blendEquationiOES(0, this.gl.FUNC_ADD);
+        state.indexedBlend.blendFunciOES(0, this.gl.ONE, this.gl.ONE_MINUS_SRC_ALPHA);
+      } else {
+        this.gl.enable(this.gl.BLEND);
+        this.gl.blendEquation(this.gl.FUNC_ADD);
+        this.gl.blendFunc(this.gl.ONE, this.gl.ONE_MINUS_SRC_ALPHA);
+      }
       this.gl.viewport(0, 0, options.width, options.height);
       this.gl.uniform2f(state.viewport, options.width, options.height);
       this.gl.uniform1f(state.cutoff, options.cutoff);
@@ -273,10 +280,17 @@ export class GaussianRasterRenderer {
       else this.gl.disable(this.gl.SAMPLE_ALPHA_TO_COVERAGE);
       if (sampleCoverage) this.gl.enable(this.gl.SAMPLE_COVERAGE);
       else this.gl.disable(this.gl.SAMPLE_COVERAGE);
-      if (blend) this.gl.enable(this.gl.BLEND);
-      else this.gl.disable(this.gl.BLEND);
-      this.gl.blendEquationSeparate(equationRgb, equationAlpha);
-      this.gl.blendFuncSeparate(sourceRgb, destinationRgb, sourceAlpha, destinationAlpha);
+      if (state.indexedBlend) {
+        if (blend) state.indexedBlend.enableiOES(this.gl.BLEND, 0);
+        else state.indexedBlend.disableiOES(this.gl.BLEND, 0);
+        state.indexedBlend.blendEquationSeparateiOES(0, equationRgb, equationAlpha);
+        state.indexedBlend.blendFuncSeparateiOES(0, sourceRgb, destinationRgb, sourceAlpha, destinationAlpha);
+      } else {
+        if (blend) this.gl.enable(this.gl.BLEND);
+        else this.gl.disable(this.gl.BLEND);
+        this.gl.blendEquationSeparate(equationRgb, equationAlpha);
+        this.gl.blendFuncSeparate(sourceRgb, destinationRgb, sourceAlpha, destinationAlpha);
+      }
       if (scissor) this.gl.enable(this.gl.SCISSOR_TEST);
       else this.gl.disable(this.gl.SCISSOR_TEST);
       this.gl.scissor(previousScissor[0], previousScissor[1], previousScissor[2], previousScissor[3]);
@@ -319,6 +333,7 @@ export class GaussianRasterRenderer {
     this.context.assertReady();
     // GL silently clamps oversized viewports; shader coordinates must use the same dimensions.
     const maxViewport = this.gl.getParameter(this.gl.MAX_VIEWPORT_DIMS) as Int32Array;
+    const indexedBlend = this.gl.getExtension('OES_draw_buffers_indexed');
     const program = this.createProgram();
     const vao = this.gl.createVertexArray();
     if (!vao) {
@@ -333,7 +348,7 @@ export class GaussianRasterRenderer {
       this.gl.deleteProgram(program);
       throw new Error('Gaussian raster shader uniform is unavailable');
     }
-    this.state = { program, vao, viewport, cutoff, applyClip, maxViewport };
+    this.state = { program, vao, viewport, cutoff, applyClip, maxViewport, indexedBlend };
   }
 
   private createProgram(): WebGLProgram {

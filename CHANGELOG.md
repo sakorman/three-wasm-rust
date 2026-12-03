@@ -2,6 +2,12 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-03 · 修复高斯绘制覆盖其他颜色附件的混合状态
+
+- 同一 WebGL2 上下文为多个颜色附件分别设置混合时，高斯绘制曾把附件 0 的混合开关、方程和因子写回全部附件，导致后续绘制颜色错误。支持 `OES_draw_buffers_indexed` 时，现在只配置和恢复输出 0。无扩展时继续使用标准混合接口。
+- Chromium 中，附件 1 的参考像素为 RGBA `[128,64,128,127]`，旧实现绘制高斯后读回 `[64,0,64,64]`。修复后，全屏和瓦片路径在正常返回及注入异常后，后续绘制均与参考像素逐字节一致。该用例验证共享上下文中的状态隔离，高斯仍只写一个颜色输出。复现命令为 `npx playwright test tests/browser/gaussian-blending.spec.ts`。
+- 按附件设置混合可对照 [WebGL 扩展规范](https://registry.khronos.org/webgl/extensions/OES_draw_buffers_indexed/) 与 [Babylon.js 9.38.1 的实现（Apache-2.0）](https://github.com/BabylonJS/Babylon.js/blob/9.38.1/packages/dev/core/src/States/alphaCullingState.ts#L174-L211)。使用多个混合目标的透明度算法见 [Weighted Blended Order-Independent Transparency](https://jcgt.org/published/0002/02/09/)。
+
 ## 2026-12-02 · 跳过裁剪框外的高斯瓦片
 
 - 局部绘制原先会读取整个网格的高斯引用并生成批次，再丢弃裁剪框外的批次。现在先求裁剪框与视口的交集，只读取相交瓦片，边缘瓦片仍按像素裁剪。
