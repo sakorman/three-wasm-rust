@@ -199,12 +199,17 @@ export class GaussianRasterRenderer {
       const top = callerScissor ? Math.min(options.height, callerScissor[1] + callerScissor[3]) : options.height;
       this.gl.enable(this.gl.SCISSOR_TEST);
       let references = 0;
+      // The VAO and record buffer stay bound for this pass. Only the first record sets the offsets.
+      let boundFirstId: number | undefined;
       this.uploads.forEachTileBatch((column, row, tileSize, firstLocalId, count) => {
         const x = column * tileSize, y = row * tileSize;
         const tileLeft = Math.max(x, left), tileBottom = Math.max(y, bottom);
         this.gl.scissor(tileLeft, tileBottom,
           Math.min(x + tileSize, right) - tileLeft, Math.min(y + tileSize, top) - tileBottom);
-        this.bindAttributes(firstLocalId);
+        if (firstLocalId !== boundFirstId) {
+          this.bindAttributes(firstLocalId);
+          boundFirstId = firstLocalId;
+        }
         this.gl.drawArraysInstanced(this.gl.TRIANGLES, 0, 6, count);
         references += count;
       }, { left, bottom, right, top });

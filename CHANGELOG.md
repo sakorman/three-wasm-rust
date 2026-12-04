@@ -2,6 +2,12 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-04 · 复用相邻高斯瓦片批次的实例属性绑定
+
+- 过去每个批次都会重新设置 7 个实例属性。现在同一次瓦片绘制中，只有首条高斯记录的位置变化时才重新绑定。各批次仍单独设置裁剪框和实例数。
+- Chromium 的 256×192 用例中，124 次绘制只需设置 49 组属性，`vertexAttribPointer` 调用从 868 次降至 343 次。首次上传、再次上传和上下文恢复后，瓦片结果均与全屏参考逐字节一致，共 10,358 个可见像素。节省的调用数取决于批次顺序，帧耗时尚未测量。复现命令为 `npx playwright test tests/browser/gaussian-tile-storage.spec.ts`。
+- WebGL 属性绑定复用可对照 [Three.js r187（MIT）](https://github.com/mrdoob/three.js/blob/r187/src/renderers/webgl/WebGLBindingStates.js#L15-L42)。高斯瓦片与批次划分见 [HiGS（2026-11-24）](https://arxiv.org/abs/2611.31918)。
+
 ## 2026-12-03 · 修复高斯绘制覆盖其他颜色附件的混合状态
 
 - 同一 WebGL2 上下文为多个颜色附件分别设置混合时，高斯绘制曾把附件 0 的混合开关、方程和因子写回全部附件，导致后续绘制颜色错误。支持 `OES_draw_buffers_indexed` 时，现在只配置和恢复输出 0。无扩展时继续使用标准混合接口。

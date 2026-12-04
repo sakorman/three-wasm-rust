@@ -14,6 +14,14 @@ test('Gaussian CPU tile submission uploads only the splat records across updates
     const extension = gl.getExtension('WEBGL_lose_context');
     if (!extension) throw new Error('Context loss extension unavailable');
     const writes: { target: number; bytes: number }[] = [];
+    const calls = { vertexAttribPointer: 0, drawArraysInstanced: 0 };
+    for (const name of ['vertexAttribPointer', 'drawArraysInstanced'] as const) {
+      const method = gl[name].bind(gl) as (...args: number[]) => void;
+      Object.defineProperty(gl, name, { value: (...args: number[]) => {
+        calls[name]++;
+        return method(...args);
+      } });
+    }
     for (const name of ['bufferData', 'bufferSubData'] as const) {
       const method = gl[name].bind(gl) as (...args: unknown[]) => unknown;
       Object.defineProperty(gl, name, { value: (...args: unknown[]) => {
@@ -47,10 +55,16 @@ test('Gaussian CPU tile submission uploads only the splat records across updates
       const rgbaSha256 = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', baseline)))
         .map(value => value.toString(16).padStart(2, '0')).join('');
       const difference = (pixels: Uint8Array) => baseline.reduce((sum, value, index) => sum + Number(value !== pixels[index]), 0);
-      const sample = () => ({
-        writes: writes.splice(0), resources: renderer.resourceStats(), hasTileBuffer: Boolean(renderer.snapshot()?.tileBuffer),
-        tileBytes: renderer.snapshot()?.tileBytes, fullDifference: difference(draw(false)), tileDifference: difference(draw(true)),
-      });
+      const sample = () => {
+        const fullDifference = difference(draw(false));
+        calls.vertexAttribPointer = 0;
+        calls.drawArraysInstanced = 0;
+        const tileDifference = difference(draw(true));
+        return {
+          writes: writes.splice(0), resources: renderer.resourceStats(), hasTileBuffer: Boolean(renderer.snapshot()?.tileBuffer),
+          tileBytes: renderer.snapshot()?.tileBytes, fullDifference, tileDifference, tileCalls: { ...calls },
+        };
+      };
       const initial = sample();
       renderer.update(upload);
       const updated = sample();
@@ -76,6 +90,9 @@ test('Gaussian CPU tile submission uploads only the splat records across updates
   expect(result.visiblePixels).toBeGreaterThan(100);
   for (const sample of [result.initial, result.updated, result.restored]) {
     expect(sample.fullDifference).toBe(0); expect(sample.tileDifference).toBe(0);
+    // The 124 batches form 49 runs with the same starting record and seven attributes each.
+    expect(sample.tileCalls.drawArraysInstanced).toBe(124);
+    expect(sample.tileCalls.vertexAttribPointer).toBeLessThanOrEqual(49 * 7);
     expect(sample.tileBytes).toBe(1284); expect(sample.resources.cpuTileBytes).toBe(1284);
     expect(sample.writes).toEqual([{ target: 0x8892, bytes: 240 }]);
     expect(sample.hasTileBuffer).toBe(false);
