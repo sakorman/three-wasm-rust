@@ -2,6 +2,12 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-07 · 同一高斯瓦片的多个批次共用裁剪框
+
+- 过去每个实例批次都会重新计算并设置裁剪框。现在只在进入新瓦片时设置，绘制结束或抛错后恢复调用方的裁剪状态。
+- Chromium 在 35×27 视口中绘制 6 个瓦片，每个瓦片包含两个批次。计入恢复操作，`gl.scissor` 从 13 次降至 7 次。画布和离屏帧缓冲共 20 组裁剪对照均与全屏参考逐字节一致。节省的调用数取决于每个瓦片的批次数，帧耗时尚未测量。复现命令为 `npx playwright test tests/browser/gaussian-scissor.spec.ts`。
+- 裁剪状态复用可对照 [Three.js r187（MIT）](https://github.com/mrdoob/three.js/blob/r187/src/renderers/webgl/WebGLState.js#L1144-L1151)。瓦片内分批光栅化见 [HiGS](https://arxiv.org/abs/2611.31918)。
+
 ## 2026-12-05 · 每个高斯 VAO 只初始化一次实例属性
 
 - 过去切换记录偏移时会重复启用属性并设置实例步进。现在每个顶点数组对象（VAO）首次绘制时配置 7 个属性，后续只更新属性指针。上下文恢复后，新 VAO 会重新初始化。

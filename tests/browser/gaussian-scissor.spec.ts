@@ -39,7 +39,12 @@ for (const offscreen of [false, true]) {
       };
       const difference = (a: Uint8Array, b: Uint8Array) => a.reduce((count, channel, index) => count + Number(channel !== b[index]), 0);
       const nativeDraw = gl.drawArraysInstanced.bind(gl);
-      let drawCalls = 0, failNextDraw = false;
+      let drawCalls = 0, scissorCalls = 0, failNextDraw = false;
+      const nativeScissor = gl.scissor.bind(gl);
+      Object.defineProperty(gl, 'scissor', { value: (...args: Parameters<typeof nativeScissor>) => {
+        scissorCalls++;
+        nativeScissor(...args);
+      } });
       const visitBatches = renderer.uploads.forEachTileBatch.bind(renderer.uploads);
       let visitedBatches = 0;
       renderer.uploads.forEachTileBatch = (callback, ...bounds) => visitBatches((...batch) => {
@@ -52,29 +57,31 @@ for (const offscreen of [false, true]) {
       } });
       try {
         const record = (x: number, y: number, rgb: number[]) => [x, y, 32, 32, .02, 0, .02, .6, 0, 0, 0, 0, ...rgb];
+        // An offscreen record separates the two visible IDs into distinct batches in each tile.
         renderer.update({
-          splatData: new Float32Array([...record(16.5, 13.5, [1, 0, 0]), ...record(30.5, 23.5, [0, 1, 0])]),
-          originalIds: new Uint32Array([4, 9]),
-          tiles: { tileSize: 16, columns: 3, rows: 2, packed: new Uint32Array([0, 2, 4, 6, 8, 10, 12, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]) },
+          splatData: new Float32Array([...record(16.5, 13.5, [1, 0, 0]), ...record(-64, -64, [0, 0, 1]),
+            ...record(30.5, 23.5, [0, 1, 0])]),
+          originalIds: new Uint32Array([4, 7, 9]),
+          tiles: { tileSize: 16, columns: 3, rows: 2, packed: new Uint32Array([0, 2, 4, 6, 8, 10, 12, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2]) },
         });
         const resources = renderer.resourceStats();
         const cases = ([
-          { enabled: false, box: [0, 0, 0, 0], calls: 6 },
-          { enabled: true, box: [0, 0, width, height], calls: 6 },
-          { enabled: true, box: [7, 5, 15, 14], calls: 4 },
-          { enabled: true, box: [30, 20, 50, 50], calls: 2 },
-          { enabled: true, box: [-7, -9, 19, 21], calls: 1 },
-          { enabled: true, box: [16, 0, 16, 16], calls: 1 },
-          { enabled: true, box: [5, 5, 0, 10], calls: 0 },
-          { enabled: true, box: [5, 5, 10, 0], calls: 0 },
-          { enabled: true, box: [width, 0, 16, 16], calls: 0 },
-          { enabled: true, box: [-20, -20, 5, 5], calls: 0 },
-        ] as const).map(({ enabled, box, calls }) => {
+          { enabled: false, box: [0, 0, 0, 0], expectedTiles: 6 },
+          { enabled: true, box: [0, 0, width, height], expectedTiles: 6 },
+          { enabled: true, box: [7, 5, 15, 14], expectedTiles: 4 },
+          { enabled: true, box: [30, 20, 50, 50], expectedTiles: 2 },
+          { enabled: true, box: [-7, -9, 19, 21], expectedTiles: 1 },
+          { enabled: true, box: [16, 0, 16, 16], expectedTiles: 1 },
+          { enabled: true, box: [5, 5, 0, 10], expectedTiles: 0 },
+          { enabled: true, box: [5, 5, 10, 0], expectedTiles: 0 },
+          { enabled: true, box: [width, 0, 16, 16], expectedTiles: 0 },
+          { enabled: true, box: [-20, -20, 5, 5], expectedTiles: 0 },
+        ] as const).map(({ enabled, box, expectedTiles }) => {
           configure(enabled, box);
           const background = pixels();
           renderer.draw(options); const full = pixels();
           configure(enabled, box);
-          const before = readState(); drawCalls = 0; visitedBatches = 0;
+          const before = readState(); drawCalls = 0; visitedBatches = 0; scissorCalls = 0;
           const references = renderer.drawTiles(options), after = readState(), tiled = pixels();
           let outsideChanges = 0;
           if (enabled) for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
@@ -82,7 +89,7 @@ for (const offscreen of [false, true]) {
             const offset = (y * width + x) * 4;
             if (tiled.subarray(offset, offset + 4).some((v, i) => v !== background[offset + i])) outsideChanges++;
           }
-          return { before, after, expectedCalls: calls, drawCalls, visitedBatches, references,
+          return { before, after, expectedTiles, drawCalls, visitedBatches, scissorCalls, references,
             differingChannels: difference(full, tiled), outsideChanges, changedChannels: difference(background, full) };
         });
         const box = [7, 5, 15, 14] as const;
@@ -104,12 +111,13 @@ for (const offscreen of [false, true]) {
     await info.attach('gaussian-scissor.json', { path, contentType: 'application/json' });
     expect(result.cases.map((entry) => entry.differingChannels)).toEqual(Array(10).fill(0));
     expect(result.cases.map((entry) => entry.outsideChanges)).toEqual(Array(10).fill(0));
-    expect(result.cases.map(entry => entry.visitedBatches)).toEqual(result.cases.map(entry => entry.expectedCalls));
     for (const entry of result.cases) {
       expect(entry.after).toEqual(entry.before);
-      expect(entry.drawCalls).toBe(entry.expectedCalls);
-      expect(entry.references).toBe(entry.expectedCalls * 2);
-      if (entry.expectedCalls) expect(entry.changedChannels).toBeGreaterThan(0);
+      expect(entry.visitedBatches).toBe(entry.expectedTiles * 2);
+      expect(entry.drawCalls).toBe(entry.expectedTiles * 2);
+      expect(entry.references).toBe(entry.expectedTiles * 2);
+      expect(entry.scissorCalls).toBe(entry.expectedTiles + 1); // Restore the caller's box once.
+      if (entry.expectedTiles) expect(entry.changedChannels).toBeGreaterThan(0);
       else expect(entry.changedChannels).toBe(0);
     }
     expect(result.afterResources).toEqual(result.resources);
