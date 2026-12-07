@@ -2,6 +2,12 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-05 · 每个高斯 VAO 只初始化一次实例属性
+
+- 过去切换记录偏移时会重复启用属性并设置实例步进。现在每个顶点数组对象（VAO）首次绘制时配置 7 个属性，后续只更新属性指针。上下文恢复后，新 VAO 会重新初始化。
+- Chromium 的 256×192 用例中，初始化后的 124 次瓦片绘制将 `enableVertexAttribArray` 和 `vertexAttribDivisor` 从各 343 次降至各 0 次。首次上传、重复上传及上下文恢复后，瓦片结果均与全屏参考逐字节一致。统计仅覆盖 WebGL 调用次数。复现命令为 `npx playwright test tests/browser/gaussian-tile-storage.spec.ts`。
+- 属性状态复用可对照 [Three.js r187（MIT）](https://github.com/mrdoob/three.js/blob/r187/src/renderers/webgl/WebGLBindingStates.js#L267-L278)。高斯分批光栅化的研究背景见 [HiGS](https://arxiv.org/abs/2611.31918)。
+
 ## 2026-12-04 · 复用相邻高斯瓦片批次的实例属性绑定
 
 - 过去每个批次都会重新设置 7 个实例属性。现在同一次瓦片绘制中，只有首条高斯记录的位置变化时才重新绑定。各批次仍单独设置裁剪框和实例数。

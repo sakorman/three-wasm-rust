@@ -101,6 +101,7 @@ function assertDrawOptions({ width, height, cutoff }: GaussianRasterDrawOptions)
 export class GaussianRasterRenderer {
   readonly uploads: GaussianUploadBuffers;
   private state: ProgramState | undefined;
+  private attributesInitialized = false;
   private currentError: unknown;
   private disposed = false;
   private readonly unsubscribe: () => void;
@@ -305,10 +306,13 @@ export class GaussianRasterRenderer {
   private bindAttributes(record: number): void {
     const stride = GAUSSIAN_RASTER_UPLOAD_STRIDE * Float32Array.BYTES_PER_ELEMENT;
     const attribute = (location: number, size: number, offset: number) => {
-      this.gl.enableVertexAttribArray(location);
+      // Enables and divisors belong to the VAO and survive record and buffer changes.
+      if (!this.attributesInitialized) {
+        this.gl.enableVertexAttribArray(location);
+        this.gl.vertexAttribDivisor(location, 1);
+      }
       this.gl.vertexAttribPointer(location, size, this.gl.FLOAT, false, stride,
         (record * GAUSSIAN_RASTER_UPLOAD_STRIDE + offset) * Float32Array.BYTES_PER_ELEMENT);
-      this.gl.vertexAttribDivisor(location, 1);
     };
     attribute(0, 2, 0);
     attribute(1, 2, 2);
@@ -317,6 +321,7 @@ export class GaussianRasterRenderer {
     attribute(4, 3, 8);
     attribute(5, 1, 11);
     attribute(6, 3, 12);
+    this.attributesInitialized = true;
   }
 
   private readonly onContextStateChange = (): void => {
@@ -400,6 +405,7 @@ export class GaussianRasterRenderer {
       this.gl.deleteProgram(this.state.program);
     }
     this.state = undefined;
+    this.attributesInitialized = false;
   }
 
   dispose(): void {
