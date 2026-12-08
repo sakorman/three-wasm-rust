@@ -2,6 +2,12 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-08 · 跳过裁剪框与视口无交集的高斯绘制
+
+- 过去空裁剪区域仍会触发全屏绘制，瓦片路径也会切换并恢复 WebGL 状态。现在两条路径在验证参数和资源后先求交集，空区域直接返回 0。PLY 帧统计按实际提交数记录，已准备的记录数单独保留。
+- Chromium 的 3 条记录用例中，全屏提交从 1 次降至 0 次，`submittedReferences` 从 3 降至 0。画布和离屏帧缓冲共 20 组裁剪对照逐字节一致。该判断仅覆盖视口裁剪，视图变化时仍需准备和上传数据。复现命令为 `npx playwright test tests/browser/gaussian-scissor.spec.ts tests/browser/gaussian-ply-renderer.spec.ts`。
+- 裁剪边界见 [Khronos glScissor](https://registry.khronos.org/OpenGL-Refpages/es3.0/html/glScissor.xhtml)，空提交处理可对照 [Three.js r187（MIT）](https://github.com/mrdoob/three.js/blob/r187/src/renderers/webgl/WebGLBufferRenderer.js#L19-L25)。进一步按遮挡关系剔除高斯的研究见 [Eurographics 2026](https://diglib.eg.org/items/e87f07bc-8702-4c07-aabf-b4bc205a75b1)。
+
 ## 2026-12-07 · 同一高斯瓦片的多个批次共用裁剪框
 
 - 过去每个实例批次都会重新计算并设置裁剪框。现在只在进入新瓦片时设置，绘制结束或抛错后恢复调用方的裁剪状态。

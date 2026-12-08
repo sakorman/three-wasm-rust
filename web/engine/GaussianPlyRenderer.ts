@@ -94,9 +94,7 @@ export class GaussianPlyRenderer {
       this.key = key;
     }
     const recordCount = this.raster.uploads.recordCount;
-    let submittedReferences = recordCount;
-    if (options.tileSize !== undefined) submittedReferences = this.raster.drawTiles(draw);
-    else this.raster.draw(draw);
+    const submittedReferences = options.tileSize !== undefined ? this.raster.drawTiles(draw) : this.raster.draw(draw);
     return { viewUpdated, recordCount, submittedReferences };
   }
 

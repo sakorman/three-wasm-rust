@@ -79,7 +79,8 @@ for (const offscreen of [false, true]) {
         ] as const).map(({ enabled, box, expectedTiles }) => {
           configure(enabled, box);
           const background = pixels();
-          renderer.draw(options); const full = pixels();
+          drawCalls = 0;
+          renderer.draw(options); const full = pixels(), fullDrawCalls = drawCalls;
           configure(enabled, box);
           const before = readState(); drawCalls = 0; visitedBatches = 0; scissorCalls = 0;
           const references = renderer.drawTiles(options), after = readState(), tiled = pixels();
@@ -89,7 +90,7 @@ for (const offscreen of [false, true]) {
             const offset = (y * width + x) * 4;
             if (tiled.subarray(offset, offset + 4).some((v, i) => v !== background[offset + i])) outsideChanges++;
           }
-          return { before, after, expectedTiles, drawCalls, visitedBatches, scissorCalls, references,
+          return { before, after, expectedTiles, fullDrawCalls, drawCalls, visitedBatches, scissorCalls, references,
             differingChannels: difference(full, tiled), outsideChanges, changedChannels: difference(background, full) };
         });
         const box = [7, 5, 15, 14] as const;
@@ -116,7 +117,8 @@ for (const offscreen of [false, true]) {
       expect(entry.visitedBatches).toBe(entry.expectedTiles * 2);
       expect(entry.drawCalls).toBe(entry.expectedTiles * 2);
       expect(entry.references).toBe(entry.expectedTiles * 2);
-      expect(entry.scissorCalls).toBe(entry.expectedTiles + 1); // Restore the caller's box once.
+      expect(entry.fullDrawCalls).toBe(entry.expectedTiles ? 1 : 0);
+      expect(entry.scissorCalls).toBe(entry.expectedTiles ? entry.expectedTiles + 1 : 0);
       if (entry.expectedTiles) expect(entry.changedChannels).toBeGreaterThan(0);
       else expect(entry.changedChannels).toBe(0);
     }

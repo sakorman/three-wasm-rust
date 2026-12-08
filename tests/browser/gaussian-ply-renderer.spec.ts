@@ -33,6 +33,10 @@ for (const tiled of [false, true]) {
         renderer.loadPly(input);
         new Uint8Array(input).fill(0);
         const staticFrames = Array.from({ length: 64 }, compare);
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(options.camera.width, 0, 1, 1);
+        const clipped = renderer.render(options);
+        gl.disable(gl.SCISSOR_TEST);
         const changes: { name: string; frame: ReturnType<typeof compare>; stable: ReturnType<typeof compare> }[] = [];
         const change = (name: string, action: () => void) => {
           action(); changes.push({ name, frame: compare(), stable: compare() });
@@ -56,13 +60,14 @@ for (const tiled of [false, true]) {
         change('tile-size', () => { options.tileSize = tiled ? 8 : 16; });
         change('full-draw', () => { options.tileSize = undefined; });
         const clipToggle = (() => { options.applyClip = false; return compare(); })();
-        return { staticFrames, changes, clipToggle, resources: renderer.resourceStats(), error: gl.getError() };
+        return { staticFrames, clipped, changes, clipToggle, resources: renderer.resourceStats(), error: gl.getError() };
       } finally { renderer.dispose(); reference.dispose(); lifecycle.dispose(); }
     }, tiled);
     const path = info.outputPath('gaussian-ply-view.json');
     await writeFile(path, JSON.stringify(result, null, 2));
     await info.attach('gaussian-ply-view.json', { path, contentType: 'application/json' });
     expect(result.staticFrames.filter(frame => frame.viewUpdated)).toHaveLength(1);
+    expect(result.clipped).toEqual({ recordCount: 3, submittedReferences: 0, viewUpdated: false });
     expect(result.staticFrames.reduce((sum, frame) => sum + frame.uploadWrites, 0)).toBe(1);
     expect(result.staticFrames.reduce((sum, frame) => sum + frame.referenceWrites, 0)).toBe(64);
     for (const frame of result.staticFrames) { expect(frame.difference).toBe(0); expect(frame.recordCount).toBe(3); }

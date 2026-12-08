@@ -176,9 +176,10 @@ export class GaussianRasterRenderer {
     return this.uploads.resourceStats();
   }
 
-  draw(options: GaussianRasterDrawOptions): void {
+  /** Returns the number of records submitted to WebGL. */
+  draw(options: GaussianRasterDrawOptions): number {
     const count = this.uploads.recordCount;
-    this.withDraw(options, count, () => {
+    return this.withDraw(options, count, () => {
       this.bindAttributes(0);
       this.gl.drawArraysInstanced(this.gl.TRIANGLES, 0, 6, count);
       return count;
@@ -193,11 +194,8 @@ export class GaussianRasterRenderer {
     if (tiles.columns !== Math.ceil(options.width / tiles.tileSize) || tiles.rows !== Math.ceil(options.height / tiles.tileSize)) {
       throw new Error('Gaussian raster tile grid does not match the draw viewport');
     }
-    return this.withDraw(options, tiles.referenceCount, callerScissor => {
-      const left = callerScissor ? Math.max(0, callerScissor[0]) : 0;
-      const bottom = callerScissor ? Math.max(0, callerScissor[1]) : 0;
-      const right = callerScissor ? Math.min(options.width, callerScissor[0] + callerScissor[2]) : options.width;
-      const top = callerScissor ? Math.min(options.height, callerScissor[1] + callerScissor[3]) : options.height;
+    return this.withDraw(options, tiles.referenceCount, bounds => {
+      const { left, bottom, right, top } = bounds;
       this.gl.enable(this.gl.SCISSOR_TEST);
       let references = 0;
       // The VAO and record buffer stay bound for this pass. Only the first record sets the offsets.
@@ -218,18 +216,26 @@ export class GaussianRasterRenderer {
         }
         this.gl.drawArraysInstanced(this.gl.TRIANGLES, 0, 6, count);
         references += count;
-      }, { left, bottom, right, top });
+      }, bounds);
       return references;
     });
   }
 
   private withDraw(options: GaussianRasterDrawOptions, referenceCount: number,
-    draw: (callerScissor: Int32Array | undefined) => number): number {
+    draw: (bounds: { left: number; bottom: number; right: number; top: number }) => number): number {
     this.validateDrawOptions(options);
     if (this.error) throw this.error;
     const state = this.state, upload = this.uploads.snapshot();
     if (!state || !upload) throw new Error('Gaussian raster GPU resources are unavailable');
     if (referenceCount === 0) return 0;
+    const scissor = this.gl.isEnabled(this.gl.SCISSOR_TEST);
+    const previousScissor = this.gl.getParameter(this.gl.SCISSOR_BOX) as Int32Array;
+    const [x, y, width, height] = previousScissor;
+    const left = scissor ? Math.max(0, x) : 0;
+    const bottom = scissor ? Math.max(0, y) : 0;
+    const right = scissor ? Math.min(options.width, x + width) : options.width;
+    const top = scissor ? Math.min(options.height, y + height) : options.height;
+    if (right <= left || top <= bottom) return 0;
     const previousProgram = this.gl.getParameter(this.gl.CURRENT_PROGRAM) as WebGLProgram | null;
     const previousVao = this.gl.getParameter(this.gl.VERTEX_ARRAY_BINDING) as WebGLVertexArrayObject | null;
     const previousArrayBuffer = this.gl.getParameter(this.gl.ARRAY_BUFFER_BINDING) as WebGLBuffer | null;
@@ -247,8 +253,6 @@ export class GaussianRasterRenderer {
     const destinationRgb = this.gl.getParameter(this.gl.BLEND_DST_RGB) as number;
     const sourceAlpha = this.gl.getParameter(this.gl.BLEND_SRC_ALPHA) as number;
     const destinationAlpha = this.gl.getParameter(this.gl.BLEND_DST_ALPHA) as number;
-    const scissor = this.gl.isEnabled(this.gl.SCISSOR_TEST);
-    const previousScissor = this.gl.getParameter(this.gl.SCISSOR_BOX) as Int32Array;
     try {
       this.gl.useProgram(state.program);
       this.gl.bindVertexArray(state.vao);
@@ -274,7 +278,7 @@ export class GaussianRasterRenderer {
       this.gl.uniform2f(state.viewport, options.width, options.height);
       this.gl.uniform1f(state.cutoff, options.cutoff);
       this.gl.uniform1i(state.applyClip, options.applyClip === false ? 0 : 1);
-      return draw(scissor ? previousScissor : undefined);
+      return draw({ left, bottom, right, top });
     } finally {
       this.gl.useProgram(previousProgram);
       this.gl.bindVertexArray(previousVao);
