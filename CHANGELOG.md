@@ -2,6 +2,12 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-09 · 高斯绘制直接读取当前顶点缓冲区
+
+- PLY 视图缓存命中和光栅绘制过去都会创建一份上传状态快照，只为检查或绑定顶点缓冲区。现在两处直接读取当前 WebGL 句柄，上下文恢复后使用重建的缓冲区。调用方仍可按需查询完整快照。
+- Chromium 在同一 64×48 视图连续绘制 64 帧，全屏和瓦片模式各自创建的上传快照均从 127 份降至 0 份。两种模式各上传一次，每帧 RGBA 与重新准备的参考图逐字节一致。上传失败重试、缓冲区释放及上下文恢复测试通过。帧耗时与 GC 尚未测量。复现命令为 `npx playwright test tests/browser/gaussian-ply-{renderer,recovery}.spec.ts`。
+- WebGL 资源可用性检查可参照 [Spark 的排序纹理初始化修复（MIT）](https://github.com/sparkjsdev/spark/commit/a8ee0cb9489d7afad2d8511170632a5459789024)。移动视角下预处理与排序结果的跨帧复用见 [CaT-GS（CVPR 2026）](https://openaccess.thecvf.com/content/CVPR2026/papers/Zhang_CaT-GS_Efficient_3DGS_Rendering_for_Large-Scale_Scenes_with_Inter-frame_Caching_CVPR_2026_paper.pdf)。
+
 ## 2026-12-08 · 跳过裁剪框与视口无交集的高斯绘制
 
 - 过去空裁剪区域仍会触发全屏绘制，瓦片路径也会切换并恢复 WebGL 状态。现在两条路径在验证参数和资源后先求交集，空区域直接返回 0。PLY 帧统计按实际提交数记录，已准备的记录数单独保留。

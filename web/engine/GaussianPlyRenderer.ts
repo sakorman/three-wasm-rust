@@ -85,7 +85,7 @@ export class GaussianPlyRenderer {
     const key = viewKey(options);
     const previousKey = this.key;
     const viewUpdated = !previousKey || key.length !== previousKey.length
-      || key.some((value, index) => value !== previousKey[index]) || !this.raster.snapshot();
+      || key.some((value, index) => value !== previousKey[index]) || !this.raster.uploads.activeSplatBuffer;
     if (viewUpdated) {
       const upload = packGaussianRasterUpload(prepareGaussianPlyForThreeCamera({ ...options, source: this.source }));
       // A failed upload retains its new recovery copy. Never reuse the old key after it.

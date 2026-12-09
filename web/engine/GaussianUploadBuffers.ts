@@ -126,6 +126,11 @@ export class GaussianUploadBuffers {
     return this.source?.originalIds.length ?? 0;
   }
 
+  /** Borrow the current record buffer for a draw. Restoration creates a new handle. */
+  get activeSplatBuffer(): WebGLBuffer | undefined {
+    return this.context.ready && !this.currentError ? this.splatBuffer : undefined;
+  }
+
   /** Accept quadratic coefficients, then copy and encode for upload and context restoration. */
   update(upload: PackedGaussianRasterUpload): void {
     if (this.disposed || this.context.state === 'disposed') throw new Error('Gaussian upload buffers are disposed');
@@ -152,11 +157,12 @@ export class GaussianUploadBuffers {
 
   /** Current GPU handles. Returns undefined while lost, failed, empty or disposed. */
   snapshot(): GaussianUploadBufferSnapshot | undefined {
-    if (!this.context.ready || this.currentError || !this.source || !this.splatBuffer) return undefined;
+    const splatBuffer = this.activeSplatBuffer;
+    if (!splatBuffer || !this.source) return undefined;
     return {
       conicEncoding: this.conicEncoding,
       recordCount: this.source.originalIds.length,
-      splatBuffer: this.splatBuffer,
+      splatBuffer,
       splatBytes: this.source.splatData.byteLength,
       splatCapacityBytes: this.splatCapacityBytes,
       ...(this.tileBuffer && { tileBuffer: this.tileBuffer }),
@@ -176,7 +182,7 @@ export class GaussianUploadBuffers {
     const cpuSplatBytes = source?.splatData.byteLength ?? 0;
     const cpuOriginalIdBytes = source?.originalIds.byteLength ?? 0;
     const cpuTileBytes = source?.tiles?.packed.byteLength ?? 0;
-    const gpuReady = !this.disposed && this.context.ready && !this.currentError && source !== undefined && this.splatBuffer !== undefined;
+    const gpuReady = this.activeSplatBuffer !== undefined;
     const gpuSplatCapacityBytes = gpuReady ? this.splatCapacityBytes : 0;
     const gpuTileCapacityBytes = gpuReady && this.tileBuffer ? this.tileCapacityBytes : 0;
     return {

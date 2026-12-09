@@ -225,8 +225,8 @@ export class GaussianRasterRenderer {
     draw: (bounds: { left: number; bottom: number; right: number; top: number }) => number): number {
     this.validateDrawOptions(options);
     if (this.error) throw this.error;
-    const state = this.state, upload = this.uploads.snapshot();
-    if (!state || !upload) throw new Error('Gaussian raster GPU resources are unavailable');
+    const state = this.state, splatBuffer = this.uploads.activeSplatBuffer;
+    if (!state || !splatBuffer) throw new Error('Gaussian raster GPU resources are unavailable');
     if (referenceCount === 0) return 0;
     const scissor = this.gl.isEnabled(this.gl.SCISSOR_TEST);
     const previousScissor = this.gl.getParameter(this.gl.SCISSOR_BOX) as Int32Array;
@@ -256,7 +256,7 @@ export class GaussianRasterRenderer {
     try {
       this.gl.useProgram(state.program);
       this.gl.bindVertexArray(state.vao);
-      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, upload.splatBuffer);
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, splatBuffer);
       // Records contain screen positions, not target depth. Compose in prepared order.
       this.gl.disable(this.gl.DEPTH_TEST);
       this.gl.depthMask(false);

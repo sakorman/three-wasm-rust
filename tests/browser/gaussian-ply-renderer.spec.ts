@@ -7,7 +7,7 @@ for (const tiled of [false, true]) {
     await expect(page.locator('#status')).toHaveText('引擎已就绪');
     await page.getByRole('button', { name: '暂停动画' }).click();
     const result = await page.evaluate(async tiled => {
-      const { ContextLifecycle, GaussianPlyRenderer, GaussianRasterRenderer, parseGaussianSplatPly,
+      const { ContextLifecycle, GaussianPlyRenderer, GaussianRasterRenderer, GaussianUploadBuffers, parseGaussianSplatPly,
         packGaussianRasterUpload, prepareGaussianPlyForThreeCamera } = await import('../../web/engine/index.ts');
       const { syntheticPly, viewOptions, pixels, difference, clear } = await import('../../tests/browser/fixtures/gaussian-ply-view.ts');
       const canvas = document.createElement('canvas'); canvas.width = 64; canvas.height = 48;
@@ -21,6 +21,12 @@ for (const tiled of [false, true]) {
       const lifecycle = new ContextLifecycle(gl), renderer = new GaussianPlyRenderer(gl, lifecycle);
       const reference = new GaussianRasterRenderer(gl, lifecycle);
       const input = syntheticPly(), source = parseGaussianSplatPly(input), options = viewOptions(tiled);
+      let snapshots = 0;
+      const snapshot = GaussianUploadBuffers.prototype.snapshot;
+      GaussianUploadBuffers.prototype.snapshot = function () {
+        if (this !== reference.uploads) snapshots++;
+        return snapshot.call(this);
+      };
       const compare = () => {
         clear(gl); const start = writes, stats = renderer.render(options), actual = pixels(gl), uploadWrites = writes - start;
         clear(gl); const referenceStart = writes;
@@ -33,6 +39,7 @@ for (const tiled of [false, true]) {
         renderer.loadPly(input);
         new Uint8Array(input).fill(0);
         const staticFrames = Array.from({ length: 64 }, compare);
+        const staticSnapshots = snapshots;
         gl.enable(gl.SCISSOR_TEST);
         gl.scissor(options.camera.width, 0, 1, 1);
         const clipped = renderer.render(options);
@@ -60,13 +67,17 @@ for (const tiled of [false, true]) {
         change('tile-size', () => { options.tileSize = tiled ? 8 : 16; });
         change('full-draw', () => { options.tileSize = undefined; });
         const clipToggle = (() => { options.applyClip = false; return compare(); })();
-        return { staticFrames, clipped, changes, clipToggle, resources: renderer.resourceStats(), error: gl.getError() };
-      } finally { renderer.dispose(); reference.dispose(); lifecycle.dispose(); }
+        return { staticFrames, staticSnapshots, clipped, changes, clipToggle, resources: renderer.resourceStats(), error: gl.getError() };
+      } finally {
+        GaussianUploadBuffers.prototype.snapshot = snapshot;
+        renderer.dispose(); reference.dispose(); lifecycle.dispose();
+      }
     }, tiled);
     const path = info.outputPath('gaussian-ply-view.json');
     await writeFile(path, JSON.stringify(result, null, 2));
     await info.attach('gaussian-ply-view.json', { path, contentType: 'application/json' });
     expect(result.staticFrames.filter(frame => frame.viewUpdated)).toHaveLength(1);
+    expect(result.staticSnapshots).toBe(0);
     expect(result.clipped).toEqual({ recordCount: 3, submittedReferences: 0, viewUpdated: false });
     expect(result.staticFrames.reduce((sum, frame) => sum + frame.uploadWrites, 0)).toBe(1);
     expect(result.staticFrames.reduce((sum, frame) => sum + frame.referenceWrites, 0)).toBe(64);
