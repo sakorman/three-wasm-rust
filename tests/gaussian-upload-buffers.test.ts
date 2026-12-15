@@ -352,3 +352,25 @@ test('Cholesky encoding preserves narrow-direction energy and the recovery copy 
   assert.deepEqual(buffers.resourceStats(), resources);
   buffers.dispose(); lifecycle.dispose();
 });
+
+test('Gaussian upload buffers handle large sparse IDs, empty tile references and error precedence', () => {
+  const fake = fakeContext(), lifecycle = new ContextLifecycle(fake.gl);
+  const buffers = new GaussianUploadBuffers(fake.gl, lifecycle, 'cholesky', 'cpu');
+  const valid = upload();
+  valid.originalIds = new Uint32Array([0xffffffff, 0x100001, 9]);
+  valid.tiles = { tileSize: 16, columns: 2, rows: 1, packed: new Uint32Array([0, 0, 0]) };
+  buffers.update(valid);
+  assert.equal(buffers.recordCount, 3);
+  assert.equal(buffers.tileLayout()!.referenceCount, 0);
+
+  const duplicateSparse = upload();
+  duplicateSparse.originalIds = new Uint32Array([0xffffffff, 8, 0xffffffff]);
+  assert.throws(() => buffers.update(duplicateSparse), /original IDs must be unique/);
+
+  const badFieldFirst = upload();
+  badFieldFirst.splatData[0] = NaN;
+  badFieldFirst.originalIds = new Uint32Array([7, 8, 8]);
+  assert.throws(() => buffers.update(badFieldFirst), /must be finite at record 0/);
+
+  buffers.dispose(); lifecycle.dispose();
+});

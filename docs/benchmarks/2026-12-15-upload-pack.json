@@ -1,0 +1,407 @@
+{
+  "control": {
+    "baselineSha": "f9cc15d38fe9f889815a3f0a35da37afe0b5828e",
+    "control": true,
+    "baselineHashes": {
+      "web/engine/gaussianTiles.ts": "687b6516db2c59de676f4acc7fb09f5fd5804468409a58231920df6b54b22e70",
+      "web/engine/gaussian.ts": "4908ed2af67dbd3766a8443d441c07f48bc9c31ff68359b38b89970bb8febef1",
+      "web/engine/GaussianUploadBuffers.ts": "a2e7942988f448ba44d9dea9ac6344b5a17027bf23b24df3556dac3e8a5c6159"
+    },
+    "currentHashes": {
+      "web/engine/gaussianTiles.ts": "687b6516db2c59de676f4acc7fb09f5fd5804468409a58231920df6b54b22e70",
+      "web/engine/gaussian.ts": "4908ed2af67dbd3766a8443d441c07f48bc9c31ff68359b38b89970bb8febef1",
+      "web/engine/GaussianUploadBuffers.ts": "a2e7942988f448ba44d9dea9ac6344b5a17027bf23b24df3556dac3e8a5c6159"
+    },
+    "node": "v20.20.2",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpu": "Apple M5",
+    "warmup": 3,
+    "rounds": 9,
+    "scope": "CPU upload packing (packGaussianRasterUpload) and buffer validation/cloning/Cholesky encoding (GaussianUploadBuffers.update with mock WebGL2 buffers, cholesky encoding, cpu tile storage). Excludes PLY decode, raster preparation and real GPU upload.",
+    "results": [
+      {
+        "tiled": false,
+        "count": 100000,
+        "retained": 68572,
+        "tileReferences": 0,
+        "packBefore": [
+          10.98645799999997,
+          14.173084000000017,
+          16.37662499999999,
+          15.677582999999913,
+          9.379042000000027,
+          19.840291999999977,
+          15.91029100000003,
+          11.789625000000001,
+          10.130541999999991
+        ],
+        "packAfter": [
+          23.229791999999975,
+          22.28245800000002,
+          12.450249999999983,
+          17.821290999999974,
+          16.283416999999986,
+          18.512707999999975,
+          18.28212499999995,
+          10.835249999999974,
+          14.386624999999981
+        ],
+        "packBaselineMedianMs": 14.173084000000017,
+        "packCurrentMedianMs": 17.821290999999974,
+        "uploadBefore": [
+          11.791375000000016,
+          9.47995800000001,
+          6.377500000000055,
+          7.64670799999999,
+          10.875541999999996,
+          10.402207999999973,
+          5.370584000000008,
+          5.66558299999997,
+          5.526791000000003
+        ],
+        "uploadAfter": [
+          5.815249999999992,
+          5.584875000000011,
+          12.704083000000082,
+          9.491416999999956,
+          5.68141700000001,
+          11.310749999999985,
+          15.433415999999966,
+          6.00366699999995,
+          7.260125000000016
+        ],
+        "uploadBaselineMedianMs": 7.64670799999999,
+        "uploadCurrentMedianMs": 7.260125000000016,
+        "identicalOutput": true,
+        "unchangedInput": true
+      },
+      {
+        "tiled": true,
+        "count": 100000,
+        "retained": 68572,
+        "tileReferences": 267813,
+        "packBefore": [
+          33.80899999999997,
+          30.92904199999998,
+          30.864207999999962,
+          27.013584000000037,
+          36.08579099999997,
+          32.559332999999924,
+          28.73675000000003,
+          36.168249999999716,
+          28.223417000000154
+        ],
+        "packAfter": [
+          32.56158299999993,
+          27.844958000000133,
+          30.251042000000098,
+          32.63420800000017,
+          36.334542000000056,
+          27.380916999999954,
+          32.1522080000002,
+          20.26733400000012,
+          26.41687499999989
+        ],
+        "packBaselineMedianMs": 30.92904199999998,
+        "packCurrentMedianMs": 30.251042000000098,
+        "uploadBefore": [
+          13.669624999999996,
+          20.5959170000001,
+          13.566792000000078,
+          21.408374999999978,
+          20.579500000000053,
+          12.155209000000013,
+          17.697415999999976,
+          17.978958000000148,
+          17.10824999999977
+        ],
+        "uploadAfter": [
+          15.292416000000003,
+          14.490082999999913,
+          13.039334000000053,
+          14.604084000000057,
+          20.893125000000055,
+          16.66266699999983,
+          20.134457999999995,
+          16.440916000000016,
+          16.936208999999963
+        ],
+        "uploadBaselineMedianMs": 17.697415999999976,
+        "uploadCurrentMedianMs": 16.440916000000016,
+        "identicalOutput": true,
+        "unchangedInput": true
+      }
+    ]
+  },
+  "count100k": {
+    "baselineSha": "f9cc15d38fe9f889815a3f0a35da37afe0b5828e",
+    "control": false,
+    "baselineHashes": {
+      "web/engine/gaussianTiles.ts": "687b6516db2c59de676f4acc7fb09f5fd5804468409a58231920df6b54b22e70",
+      "web/engine/gaussian.ts": "4908ed2af67dbd3766a8443d441c07f48bc9c31ff68359b38b89970bb8febef1",
+      "web/engine/GaussianUploadBuffers.ts": "a2e7942988f448ba44d9dea9ac6344b5a17027bf23b24df3556dac3e8a5c6159"
+    },
+    "currentHashes": {
+      "web/engine/gaussianTiles.ts": "0669394b10f90535b3201614617391b455a95e004b71affb4328ef534efff3bc",
+      "web/engine/gaussian.ts": "39f73a5aa2d01b797edef61f4ae71b43fe749e6c31525f17a81402a350ab069f",
+      "web/engine/GaussianUploadBuffers.ts": "a55c3a71dad2abbc4846a1b5c5af3f085d21f90a04c78a516f970286b596c059"
+    },
+    "node": "v20.20.2",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpu": "Apple M5",
+    "warmup": 3,
+    "rounds": 9,
+    "scope": "CPU upload packing (packGaussianRasterUpload) and buffer validation/cloning/Cholesky encoding (GaussianUploadBuffers.update with mock WebGL2 buffers, cholesky encoding, cpu tile storage). Excludes PLY decode, raster preparation and real GPU upload.",
+    "results": [
+      {
+        "tiled": false,
+        "count": 100000,
+        "retained": 68572,
+        "tileReferences": 0,
+        "packBefore": [
+          22.689583000000027,
+          20.85187499999995,
+          11.30824999999993,
+          9.793499999999995,
+          13.674750000000017,
+          13.994042000000036,
+          10.840667000000053,
+          14.871999999999957,
+          26.726
+        ],
+        "packAfter": [
+          7.74595800000003,
+          10.124209000000008,
+          6.775500000000079,
+          7.3740830000000415,
+          4.901000000000067,
+          10.07691699999998,
+          3.0505829999999605,
+          3.183082999999897,
+          24.320542000000046
+        ],
+        "packBaselineMedianMs": 13.994042000000036,
+        "packCurrentMedianMs": 7.3740830000000415,
+        "uploadBefore": [
+          8.833042000000034,
+          5.844207999999924,
+          8.754415999999992,
+          6.803709000000026,
+          5.442083000000025,
+          7.421041999999943,
+          5.675792000000001,
+          7.4102080000000115,
+          18.27570800000001
+        ],
+        "uploadAfter": [
+          4.116041999999993,
+          4.127415999999982,
+          3.7195420000000468,
+          4.653999999999996,
+          8.150541999999973,
+          4.030957999999941,
+          3.901625000000081,
+          5.940249999999992,
+          12.672374999999988
+        ],
+        "uploadBaselineMedianMs": 7.4102080000000115,
+        "uploadCurrentMedianMs": 4.127415999999982,
+        "identicalOutput": true,
+        "unchangedInput": true
+      },
+      {
+        "tiled": true,
+        "count": 100000,
+        "retained": 68572,
+        "tileReferences": 267813,
+        "packBefore": [
+          26.798166000000037,
+          38.26912500000003,
+          35.571042000000034,
+          26.22499999999991,
+          25.357833000000028,
+          30.118375000000015,
+          27.596082999999908,
+          26.861625000000004,
+          31.298957999999857
+        ],
+        "packAfter": [
+          9.105457999999999,
+          3.283333999999968,
+          3.403500000000122,
+          4.7123750000000655,
+          5.022167000000081,
+          11.34420799999998,
+          9.439374999999927,
+          6.640249999999924,
+          8.339791999999989
+        ],
+        "packBaselineMedianMs": 27.596082999999908,
+        "packCurrentMedianMs": 6.640249999999924,
+        "uploadBefore": [
+          17.61562499999991,
+          15.42429200000015,
+          18.99679200000014,
+          22.75041699999997,
+          12.539041999999881,
+          17.889791999999943,
+          15.798999999999978,
+          18.081292000000076,
+          19.263542000000143
+        ],
+        "uploadAfter": [
+          9.513875000000098,
+          6.965582999999924,
+          5.924541999999974,
+          4.493832999999995,
+          4.347166999999899,
+          4.217124999999896,
+          7.961166000000048,
+          6.826332999999977,
+          9.837833000000046
+        ],
+        "uploadBaselineMedianMs": 17.889791999999943,
+        "uploadCurrentMedianMs": 6.826332999999977,
+        "identicalOutput": true,
+        "unchangedInput": true
+      }
+    ]
+  },
+  "count500k": {
+    "baselineSha": "f9cc15d38fe9f889815a3f0a35da37afe0b5828e",
+    "control": false,
+    "baselineHashes": {
+      "web/engine/gaussianTiles.ts": "687b6516db2c59de676f4acc7fb09f5fd5804468409a58231920df6b54b22e70",
+      "web/engine/gaussian.ts": "4908ed2af67dbd3766a8443d441c07f48bc9c31ff68359b38b89970bb8febef1",
+      "web/engine/GaussianUploadBuffers.ts": "a2e7942988f448ba44d9dea9ac6344b5a17027bf23b24df3556dac3e8a5c6159"
+    },
+    "currentHashes": {
+      "web/engine/gaussianTiles.ts": "0669394b10f90535b3201614617391b455a95e004b71affb4328ef534efff3bc",
+      "web/engine/gaussian.ts": "39f73a5aa2d01b797edef61f4ae71b43fe749e6c31525f17a81402a350ab069f",
+      "web/engine/GaussianUploadBuffers.ts": "a55c3a71dad2abbc4846a1b5c5af3f085d21f90a04c78a516f970286b596c059"
+    },
+    "node": "v20.20.2",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpu": "Apple M5",
+    "warmup": 3,
+    "rounds": 9,
+    "scope": "CPU upload packing (packGaussianRasterUpload) and buffer validation/cloning/Cholesky encoding (GaussianUploadBuffers.update with mock WebGL2 buffers, cholesky encoding, cpu tile storage). Excludes PLY decode, raster preparation and real GPU upload.",
+    "results": [
+      {
+        "tiled": false,
+        "count": 500000,
+        "retained": 342857,
+        "tileReferences": 0,
+        "packBefore": [
+          121.86149999999998,
+          99.90304200000014,
+          122.8326669999999,
+          112.855458,
+          99.85762499999987,
+          95.2529999999997,
+          110.81966700000021,
+          108.94883299999992,
+          107.97591700000021
+        ],
+        "packAfter": [
+          31.584749999999985,
+          27.079332999999906,
+          28.66924999999992,
+          25.782832999999982,
+          26.032916999999998,
+          37.32612500000005,
+          32.36408299999994,
+          36.24499999999989,
+          43.75675000000001
+        ],
+        "packBaselineMedianMs": 108.94883299999992,
+        "packCurrentMedianMs": 31.584749999999985,
+        "uploadBefore": [
+          52.49816699999997,
+          61.22762499999999,
+          56.47000000000003,
+          61.57987500000013,
+          47.112583000000086,
+          62.20304199999964,
+          47.829291999999896,
+          64.50808300000017,
+          56.64295799999991
+        ],
+        "uploadAfter": [
+          28.13670900000011,
+          25.92100000000005,
+          36.62225000000012,
+          36.640666999999894,
+          31.99062499999991,
+          25.640208000000257,
+          26.369708999999602,
+          28.845166000000063,
+          30.70941700000003
+        ],
+        "uploadBaselineMedianMs": 56.64295799999991,
+        "uploadCurrentMedianMs": 28.845166000000063,
+        "identicalOutput": true,
+        "unchangedInput": true
+      },
+      {
+        "tiled": true,
+        "count": 500000,
+        "retained": 342857,
+        "tileReferences": 1339179,
+        "packBefore": [
+          132.64145800000006,
+          143.23162500000035,
+          163.63524999999936,
+          248.32337499999994,
+          163.7877499999995,
+          112.7602910000005,
+          108.61529200000041,
+          106.01879199999985,
+          174.61112500000036
+        ],
+        "packAfter": [
+          38.06554099999994,
+          36.218541999999616,
+          90.24441699999988,
+          67.69275000000016,
+          43.46175000000039,
+          29.339750000000095,
+          22.992833999999675,
+          21.461583000000246,
+          22.929916999999477
+        ],
+        "packBaselineMedianMs": 143.23162500000035,
+        "packCurrentMedianMs": 36.218541999999616,
+        "uploadBefore": [
+          97.6864999999998,
+          95.52058299999953,
+          183.25304200000028,
+          125.38191700000061,
+          126.35649999999987,
+          85.28012499999932,
+          79.28099999999995,
+          81.14154099999996,
+          89.71450000000004
+        ],
+        "uploadAfter": [
+          38.19145800000024,
+          26.455415999999786,
+          63.889916000000085,
+          28.961208000000624,
+          32.510167000000365,
+          22.789084000000003,
+          22.93104200000016,
+          23.129750000000058,
+          38.36058300000059
+        ],
+        "uploadBaselineMedianMs": 95.52058299999953,
+        "uploadCurrentMedianMs": 28.961208000000624,
+        "identicalOutput": true,
+        "unchangedInput": true
+      }
+    ]
+  }
+}

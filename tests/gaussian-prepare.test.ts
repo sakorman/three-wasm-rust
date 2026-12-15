@@ -172,3 +172,22 @@ test('Gaussian packing agrees with Rust tile validation on per-tile uniqueness',
     assert.deepEqual(packed, original);
   }
 });
+
+test('Gaussian packing handles large sparse original IDs and preserves error order', () => {
+  const prepared = prepareGaussianRaster({
+    centers: new Float32Array([0, 0, 2, 0, 0, 3, 0, 0, 4]),
+    covariances: repeatedCovariance().slice(0, 18), opacities: new Float32Array([.5, .6, .7]), cutoff: .1, camera,
+  });
+  const sparse = packGaussianRasterUpload({ ...prepared, originalIds: new Uint32Array([0xffffffff, 0x100001, 7]) });
+  assert.deepEqual(Array.from(sparse.originalIds), [0xffffffff, 0x100001, 7]);
+  assert.throws(
+    () => packGaussianRasterUpload({ ...prepared, originalIds: new Uint32Array([0xffffffff, 7, 0xffffffff]) }),
+    /original IDs must be unique/,
+  );
+  const badCenter = prepared.screenCenters.slice();
+  badCenter[0] = NaN;
+  assert.throws(
+    () => packGaussianRasterUpload({ ...prepared, screenCenters: badCenter, originalIds: new Uint32Array([1, 2, 2]) }),
+    /screen center must be finite at index 0/,
+  );
+});

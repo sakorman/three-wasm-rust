@@ -9,7 +9,7 @@ import {
   gaussian_viewport_indices,
   gaussian_visible_indices,
 } from '../../pkg/three_wasm_rust.js';
-import { copyGaussianRasterTiles } from './gaussianTiles.ts';
+import { copyGaussianRasterTiles, createUniqueIdChecker } from './gaussianTiles.ts';
 
 export interface GaussianRasterCamera {
   focalX: number;
@@ -229,11 +229,9 @@ export function packGaussianRasterUpload(prepared: PreparedGaussianRaster): Pack
   const clipCoefficients = prepared.clipCoefficients;
   if (clipCoefficients && clipCoefficients.length !== count * 3) throw new Error('Prepared Gaussian clip coefficients have inconsistent length');
   const result = new Float32Array(count * GAUSSIAN_RASTER_UPLOAD_STRIDE);
-  const seenOriginalIds = new Set<number>();
+  const checkOriginalId = createUniqueIdChecker(prepared.originalIds, 'Prepared Gaussian original IDs must be unique');
   for (let index = 0; index < count; index++) {
-    const sourceId = prepared.originalIds[index];
-    if (seenOriginalIds.has(sourceId)) throw new Error('Prepared Gaussian original IDs must be unique');
-    seenOriginalIds.add(sourceId);
+    checkOriginalId(index);
     const centerOffset = index * 2, covarianceOffset = index * 3, record = index * GAUSSIAN_RASTER_UPLOAD_STRIDE;
     const centerX = prepared.screenCenters[centerOffset], centerY = prepared.screenCenters[centerOffset + 1];
     const halfWidth = prepared.halfExtents[centerOffset], halfHeight = prepared.halfExtents[centerOffset + 1];
@@ -253,19 +251,31 @@ export function packGaussianRasterUpload(prepared: PreparedGaussianRaster): Pack
     if (conicXX <= 0 || conicYY <= 0 || conicXX * conicYY - conicXY * conicXY <= 0) {
       throw new Error(`Gaussian conic is not positive definite after f32 rounding at index ${index}`);
     }
-    result.set([centerX, centerY, halfWidth, halfHeight, conicXX, conicXY, conicYY, opacity], record);
+    result[record] = centerX;
+    result[record + 1] = centerY;
+    result[record + 2] = halfWidth;
+    result[record + 3] = halfHeight;
+    result[record + 4] = conicXX;
+    result[record + 5] = conicXY;
+    result[record + 6] = conicYY;
+    result[record + 7] = opacity;
     if (clipCoefficients) {
       const clipOffset = index * 3;
       const clipX = clipCoefficients[clipOffset], clipY = clipCoefficients[clipOffset + 1], clipH = clipCoefficients[clipOffset + 2];
       checkFinite(clipX, 'clip coefficient', index); checkFinite(clipY, 'clip coefficient', index); checkFinite(clipH, 'clip coefficient', index);
-      result.set([clipX, clipY, clipH, 1], record + 8);
+      result[record + 8] = clipX;
+      result[record + 9] = clipY;
+      result[record + 10] = clipH;
+      result[record + 11] = 1;
     }
     const colorOffset = index * 3;
     const red = finiteF32(prepared.colors[colorOffset], 'color', index);
     const green = finiteF32(prepared.colors[colorOffset + 1], 'color', index);
     const blue = finiteF32(prepared.colors[colorOffset + 2], 'color', index);
     if (red < 0 || green < 0 || blue < 0) throw new Error(`Gaussian color must be non-negative at index ${index}`);
-    result.set([red, green, blue], record + 12);
+    result[record + 12] = red;
+    result[record + 13] = green;
+    result[record + 14] = blue;
   }
   return {
     splatData: result,

@@ -2,6 +2,13 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-15 · 高斯上传打包与瓦片校验去除临时数组和集合哈希
+
+- `packGaussianRasterUpload` 过去在循环内为每条高斯分配 2–3 个临时 JS 数组再调用 `Float32Array.set`，并使用 `Set` 校验原始 ID 唯一性；`copyGaussianRasterTiles` 与 `GaussianUploadBuffers` 克隆校验也分别在每个瓦片和每次上传中使用 `Set`。现在改为直接按偏移写入 `Float32Array`，对 `≤ 1,048,576` 的密集 `Uint32Array` 原始 ID 改用位图查重（超限回退 `Set`），瓦片去重改用可复用的 `Uint32Array` 瓦片标记表（空引用跳过分配），保留原有异常顺序与完整深拷贝语义。
+- Apple M5、Node 20.20.2、三轮预热与九轮 AB/BA 交替采样（[原始对照](docs/benchmarks/2026-12-15-upload-pack.json)，合成 PLY 准备视图，含模拟 WebGL 缓冲 `cholesky` 编码与 `cpu` 瓦片存储，不含真实 GPU 上传、光栅化与 GC 峰值）：10 万项（保留 68,572 项）整幅/瓦片打包中位数由 13.99→7.37 / 27.60→6.64 ms，上传缓冲更新由 7.41→4.13 / 17.89→6.83 ms（同实现控制组为 14.17→17.82 / 30.93→30.25 与 7.65→7.26 / 17.70→16.44 ms）；50 万项（保留 342,857 项，瓦片含 1,339,179 条引用）打包由 108.95→31.58 / 143.23→36.22 ms，上传缓冲更新由 56.64→28.85 / 95.52→28.96 ms，前后输出 SHA-256 逐字节一致且输入不变。
+- 95 项 Rust、144 项 Node（含新增超大稀疏 ID、空瓦片引用与异常优先级回归）、24 项 Chromium 高斯浏览器测试、Rust fmt/clippy、TypeScript strict 与生产构建通过。尚未测量真实模型、连续移动视角下的浏览器 GC 与端到端帧耗时。复现命令为 `npx tsx tests/benchmarks/gaussian-upload-pack.ts f9cc15d 500000 9`。
+- 直接写入类型化数组可对照 [Spark 的 PackedSplats（MIT）](https://github.com/sparkjsdev/spark/blob/main/src/PackedSplats.ts)；浏览器 3DGS 的内存与位图开销控制背景见 [WebSplatter（arXiv:2602.03207，2026）](https://arxiv.org/abs/2602.03207)。
+
 ## 2026-12-09 · 高斯绘制直接读取当前顶点缓冲区
 
 - PLY 视图缓存命中和光栅绘制过去都会创建一份上传状态快照，只为检查或绑定顶点缓冲区。现在两处直接读取当前 WebGL 句柄，上下文恢复后使用重建的缓冲区。调用方仍可按需查询完整快照。

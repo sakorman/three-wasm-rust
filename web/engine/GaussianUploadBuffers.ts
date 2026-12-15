@@ -1,5 +1,5 @@
 import { GAUSSIAN_RASTER_UPLOAD_STRIDE } from './gaussian.ts';
-import { copyGaussianRasterTiles } from './gaussianTiles.ts';
+import { copyGaussianRasterTiles, createUniqueIdChecker } from './gaussianTiles.ts';
 import type { PackedGaussianRasterUpload } from './gaussian.ts';
 import type { ContextLifecycle } from './ContextLifecycle.ts';
 
@@ -45,12 +45,10 @@ function cloneUpload(upload: PackedGaussianRasterUpload, encoding: GaussianConic
   if (upload.splatData.length !== recordCount * GAUSSIAN_RASTER_UPLOAD_STRIDE) {
     throw new Error('Gaussian upload records have inconsistent lengths');
   }
-  const seenOriginalIds = new Set<number>();
+  const checkOriginalId = createUniqueIdChecker(upload.originalIds, 'Gaussian upload original IDs must be unique');
   for (let index = 0; index < recordCount; index++) {
     const record = index * GAUSSIAN_RASTER_UPLOAD_STRIDE;
-    const originalId = upload.originalIds[index];
-    if (seenOriginalIds.has(originalId)) throw new Error('Gaussian upload original IDs must be unique');
-    seenOriginalIds.add(originalId);
+    checkOriginalId(index);
     for (let component = 0; component < GAUSSIAN_RASTER_UPLOAD_STRIDE; component++) {
       if (!Number.isFinite(upload.splatData[record + component])) {
         throw new Error(`Gaussian upload data must be finite at record ${index}`);
