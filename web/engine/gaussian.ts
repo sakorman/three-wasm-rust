@@ -1,14 +1,4 @@
-import {
-  gaussian_clip_depth_support_indices,
-  gaussian_depth_order,
-  gaussian_filter_screen_covariances,
-  gaussian_filtered_halfspace_clip_coefficients,
-  gaussian_project_covariances,
-  gaussian_screen_bounds,
-  gaussian_tile_bins,
-  gaussian_viewport_indices,
-  gaussian_visible_indices,
-} from '../../pkg/three_wasm_rust.js';
+import { gaussian_prepare_raster } from '../../pkg/three_wasm_rust.js';
 import { copyGaussianRasterTiles, createUniqueIdChecker } from './gaussianTiles.ts';
 
 export interface GaussianRasterCamera {
@@ -79,36 +69,13 @@ export interface PackedGaussianRasterUpload {
   tiles?: GaussianRasterTiles;
 }
 
-function gather(values: Float32Array, stride: number, indices: Uint32Array): Float32Array {
-  const result = new Float32Array(indices.length * stride);
-  for (let output = 0; output < indices.length; output++) {
-    const inputOffset = indices[output] * stride, outputOffset = output * stride;
-    for (let component = 0; component < stride; component++) result[outputOffset + component] = values[inputOffset + component];
-  }
-  return result;
-}
-
-function localIndices(length: number): Uint32Array {
-  const indices = new Uint32Array(length);
-  for (let index = 0; index < length; index++) indices[index] = index;
-  return indices;
-}
+const EMPTY_F32 = new Float32Array(0);
 
 function checkInputShape({ centers, covariances, opacities, colors }: GaussianRasterPreparationOptions): void {
   if (centers.length % 3 !== 0 || covariances.length !== centers.length * 2 || opacities.length !== centers.length / 3) {
     throw new Error('Gaussian centers, covariances and opacities must have matching xyz, six-value and scalar lengths');
   }
   if (colors && colors.length !== centers.length) throw new Error('Gaussian colors must use one RGB triple per center');
-}
-
-function checkedColors(colors: Float32Array | undefined, length: number): Float32Array {
-  if (!colors) return new Float32Array(length).fill(1);
-  for (let index = 0; index < colors.length; index++) {
-    if (!Number.isFinite(colors[index]) || colors[index] < 0) {
-      throw new Error(`Gaussian color must be finite and non-negative at component ${index}`);
-    }
-  }
-  return colors;
 }
 
 function checkTileSize(tileSize: number | undefined, camera: GaussianRasterCamera): void {
@@ -141,75 +108,50 @@ export function prepareGaussianRaster(options: GaussianRasterPreparationOptions)
   checkInputShape(options);
   checkTileSize(options.tileSize, options.camera);
   const { centers, covariances, opacities, cutoff, camera, clipPlane } = options;
-  const colors = checkedColors(options.colors, centers.length);
-  const filterVariance = options.filterVariance ?? 0;
-  const visible = gaussian_visible_indices(opacities, cutoff);
-  const supported = gaussian_clip_depth_support_indices(
-    centers, covariances, opacities, visible, cutoff, camera.near, camera.far,
+  const view = gaussian_prepare_raster(
+    centers,
+    covariances,
+    opacities,
+    options.colors ?? EMPTY_F32,
+    cutoff,
+    camera.focalX,
+    camera.focalY,
+    camera.principalX,
+    camera.principalY,
+    camera.near,
+    camera.far,
+    camera.width,
+    camera.height,
+    options.filterVariance ?? 0,
+    clipPlane !== undefined,
+    clipPlane?.normal ?? EMPTY_F32,
+    clipPlane?.offset ?? 0,
+    options.tileSize ?? 0,
   );
-  const candidateCenters = gather(centers, 3, supported);
-  const candidateCovariances = gather(covariances, 6, supported);
-  const candidateOpacities = gather(opacities, 1, supported);
-  const projected = gaussian_project_covariances(
-    candidateCenters, candidateCovariances,
-    camera.focalX, camera.focalY, camera.principalX, camera.principalY,
-  );
-  const screenCenters = new Float32Array(supported.length * 2);
-  const depths = new Float32Array(supported.length);
-  const screenCovariances = new Float32Array(supported.length * 3);
-  for (let index = 0; index < supported.length; index++) {
-    const projectedOffset = index * 6;
-    screenCenters[index * 2] = projected[projectedOffset];
-    screenCenters[index * 2 + 1] = projected[projectedOffset + 1];
-    depths[index] = projected[projectedOffset + 2];
-    for (let component = 0; component < 3; component++) screenCovariances[index * 3 + component] = projected[projectedOffset + 3 + component];
-  }
-  const filtered = gaussian_filter_screen_covariances(screenCovariances, candidateOpacities, filterVariance);
-  const filteredCovariances = new Float32Array(supported.length * 3);
-  const filteredOpacities = new Float32Array(supported.length);
-  for (let index = 0; index < supported.length; index++) {
-    const filteredOffset = index * 4;
-    for (let component = 0; component < 3; component++) filteredCovariances[index * 3 + component] = filtered[filteredOffset + component];
-    filteredOpacities[index] = filtered[filteredOffset + 3];
-  }
-  const halfExtents = gaussian_screen_bounds(filteredCovariances, filteredOpacities, cutoff);
-  const viewport = gaussian_viewport_indices(
-    screenCenters, halfExtents, localIndices(supported.length), camera.width, camera.height,
-  );
-  const order = gaussian_depth_order(depths, viewport);
-  // Only retained splats need clip coefficients. Culled geometry has already been validated.
-  const clipCoefficients = clipPlane
-    ? gaussian_filtered_halfspace_clip_coefficients(
-      gather(candidateCenters, 3, order), gather(candidateCovariances, 6, order),
-      camera.focalX, camera.focalY, clipPlane.normal, clipPlane.offset, filterVariance,
-    )
-    : undefined;
-  const originalIds = new Uint32Array(order.length);
-  for (let index = 0; index < order.length; index++) originalIds[index] = supported[order[index]];
-  const prepared: PreparedGaussianRaster = {
-    originalIds,
-    screenCenters: gather(screenCenters, 2, order),
-    screenCovariances: gather(filteredCovariances, 3, order),
-    opacities: gather(filteredOpacities, 1, order),
-    colors: gather(colors, 3, originalIds),
-    depths: gather(depths, 1, order),
-    halfExtents: gather(halfExtents, 2, order),
-    ...(clipCoefficients && { clipCoefficients }),
-  };
-  if (options.tileSize !== undefined) {
-    const columns = Math.ceil(camera.width / options.tileSize);
-    const rows = Math.ceil(camera.height / options.tileSize);
-    prepared.tiles = {
-      tileSize: options.tileSize,
-      columns,
-      rows,
-      packed: gaussian_tile_bins(
-        prepared.screenCenters, prepared.halfExtents, localIndices(prepared.originalIds.length),
-        camera.width, camera.height, options.tileSize,
-      ),
+  try {
+    const clipCoefficients = clipPlane ? view.take_clip_coefficients() : undefined;
+    const packed = options.tileSize !== undefined ? view.take_tiles_packed() : undefined;
+    return {
+      originalIds: view.take_original_ids(),
+      screenCenters: view.take_screen_centers(),
+      screenCovariances: view.take_screen_covariances(),
+      opacities: view.take_opacities(),
+      colors: view.take_colors(),
+      depths: view.take_depths(),
+      halfExtents: view.take_half_extents(),
+      ...(clipCoefficients && { clipCoefficients }),
+      ...(packed && options.tileSize !== undefined && {
+        tiles: {
+          tileSize: options.tileSize,
+          columns: view.tile_columns(),
+          rows: view.tile_rows(),
+          packed,
+        },
+      }),
     };
+  } finally {
+    view.free();
   }
-  return prepared;
 }
 
 /**

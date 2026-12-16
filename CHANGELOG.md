@@ -2,6 +2,13 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-16 · 合并高斯光栅视图准备到单次 WASM 调用
+
+- `prepareGaussianRaster` 过去分 8–9 次跨越 JS/WASM 边界依次筛选、投影、滤波、求范围、视口裁剪、排序、计算裁切系数和瓦片分箱，中间在 JS 侧做 9 次 `gather` 重排和多次数组拆分；`gaussian_filtered_halfspace_clip_coefficients` 还会为保留项重新投影与滤波二维协方差；`prepareGaussianPlyForThreeCamera` 也会重复校验并收集将被 SH 求值覆盖的源颜色。现在 `src/gaussian.rs` 新增共享内部单高斯计算单元和 `gaussian_prepare_raster` / `GaussianPreparedRaster`，在一次 WASM 调用内完成整条准备链路并直接复用已滤波的二维协方差求裁切系数；PLY 准备不再向光栅准备重复传入源颜色（仍由 `validateSource` 校验），独立 WASM 导出接口全部保留。
+- Apple M5、Node 20.20.2、三轮预热与九轮 AB/BA 交替采样（对比基线 `ab98d4c`，[原始对照](docs/benchmarks/2026-12-16-fused-prepare.json)，合成 PLY 视图准备，不含解码、上传与 GPU）：10 万项（保留 68,572 项）SH0 整幅/瓦片中位数由 20.73→17.22 / 23.55→18.17 ms，SH3 由 37.38→31.83 / 40.03→34.63 ms；50 万项（保留 342,857 项）SH0 为 126.36→106.57 / 121.34→107.06 ms，SH3 为 224.94→201.63 / 220.25→207.68 ms；独立 `prepareGaussianRaster`（含颜色、裁切与 32px 瓦片）在 10 万/50 万项由 14.33→10.77 / 76.10→63.27 ms，前后输出逐项一致且源数据不变。
+- 96 项 Rust（含新增融合与分步流水线逐位一致及输入校验测试）、144 项 Node、30 项 Chromium 高斯准备与绘制浏览器测试、原生与 WASM Clippy、rustfmt、TypeScript strict 和生产构建通过。尚未测量连续移动视角下的真实模型端到端帧耗时与浏览器 GC 峰值。复现命令为 `npx tsx tests/benchmarks/ply-view.ts ab98d4c 500000 9`。
+- 几何筛选先于外观属性读取以减少无效传输的思路参考 [CLM（ASPLOS 2026，arXiv:2511.04951）](https://arxiv.org/abs/2511.04951) 与 [WebSplatter（arXiv:2602.03207，2026）](https://arxiv.org/abs/2602.03207) 的分阶段剔除管线；此处仅在既有 CPU/WASM 管线内合并调用并复用中间协方差，未引入 GPU 计算或外部代码。
+
 ## 2026-12-15 · 高斯上传打包与瓦片校验去除临时数组和集合哈希
 
 - `packGaussianRasterUpload` 过去在循环内为每条高斯分配 2–3 个临时 JS 数组再调用 `Float32Array.set`，并使用 `Set` 校验原始 ID 唯一性；`copyGaussianRasterTiles` 与 `GaussianUploadBuffers` 克隆校验也分别在每个瓦片和每次上传中使用 `Set`。现在改为直接按偏移写入 `Float32Array`，对 `≤ 1,048,576` 的密集 `Uint32Array` 原始 ID 改用位图查重（超限回退 `Set`），瓦片去重改用可复用的 `Uint32Array` 瓦片标记表（空引用跳过分配），保留原有异常顺序与完整深拷贝语义。

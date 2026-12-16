@@ -417,8 +417,8 @@ export function prepareGaussianPlyForThreeCamera({
   const modelCameraPosition = modelCameraPositionFromThreeWorld(modelToWorld, threeCameraWorldPosition);
   const worldToCamera = composeThreeModelToPositiveZCamera(modelToWorld, threeWorldToView);
   const geometry = transformGaussianPlyGeometry(source, worldToCamera);
-  // Raster preparation only reads these attributes and owns its compact output arrays.
-  const prepared = prepareGaussianRaster({ ...geometry, opacities: source.opacities, colors: source.colors,
+  // Source colors were already checked by validateSource() and are replaced by SH evaluation below.
+  const prepared = prepareGaussianRaster({ ...geometry, opacities: source.opacities,
     cutoff, camera, filterVariance, clipPlane, tileSize });
   // Geometry culling precedes direction normalization: a culled center may coincide with the camera.
   const count = prepared.originalIds.length, stride = 3 * (source.shDegree + 1) ** 2;
