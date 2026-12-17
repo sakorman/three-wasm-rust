@@ -2,6 +2,13 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-17 · 合并 PLY 相机空间变换与光栅准备并顺序求值 SH
+
+- `prepareGaussianPlyForThreeCamera` 过去先调用 `gaussian_transform_camera_space` 返回全部 `N` 项的 `9×f32` 打包数组，再在 JS 拆分并在 `prepareGaussianRaster` 中重新复制进 WASM 并重复校验协方差；`gaussian_sh_colors` 也对每个高斯按颜色通道执行三次跨步遍历，JS 侧逐标量拷贝 SH 系数。现在 `src/gaussian.rs` 新增共享的 `prepare_supported_raster` 与 `gaussian_prepare_ply_raster`，在单次 WASM 调用内完成整批变换校验并仅保留支持范围内候选进入投影与分箱；`gaussian_sh_colors` 增加 0 阶快速路径并对 1–3 阶改为单次顺序 RGB 累加（保持逐基函数 `f64` 累加顺序）；`GaussianPly.ts` 改用融合入口并按 RGB 三元组步进收集可见 SH 系数。
+- Apple M5、Node 20.20.2、三轮预热与九轮 AB/BA 交替采样（对比基线 `c619b6f`，[原始对照](docs/benchmarks/2026-12-17-ply-fused-sh.json)，同步 PLY 视图准备，不含解码、上传与 GPU；基准两侧共用已更新的 WASM，因此该对照隔离 `gaussian_prepare_ply_raster` 与 RGB 三元组收集收益）：10 万项（保留 68,572 项）SH0 整幅/瓦片中位数由 13.43→12.59 / 14.41→13.67 ms，SH3 由 28.38→25.82 / 30.01→27.48 ms；50 万项（保留 342,857 项）SH0 为 74.87→69.81 / 79.31→74.57 ms，SH3 为 155.73→143.10 / 160.46→147.08 ms（`c619b6f` 当时使用旧 WASM 为 106.57 / 107.06 / 201.63 / 207.68 ms）。所有组输出逐项一致且源数据不变。
+- 97 项 Rust（含新增融合 PLY 准备与非正定已剔除项拒绝测试）、144 项 Node、30 项 Chromium 高斯 PLY 与准备浏览器测试、原生与 WASM Clippy、rustfmt、TypeScript strict 和生产构建通过。尚未测量真实模型、连续移动视角下的浏览器 GC 峰值与端到端帧耗时。复现命令为 `npx tsx tests/benchmarks/ply-view.ts c619b6f 500000 9`。
+- Rust/WASM 管线与 SH 属性访问对照 [Brush（Apache-2.0）](https://github.com/ArthurBrussee/brush) 与 [WebSplatter（arXiv:2602.03207，2026）](https://arxiv.org/abs/2602.03207)；此处未引入 GPU 着色或多线程，仍保持同步 CPU/WASM 接口与 `f64` 中间校验精度。
+
 ## 2026-12-16 · 合并高斯光栅视图准备到单次 WASM 调用
 
 - `prepareGaussianRaster` 过去分 8–9 次跨越 JS/WASM 边界依次筛选、投影、滤波、求范围、视口裁剪、排序、计算裁切系数和瓦片分箱，中间在 JS 侧做 9 次 `gather` 重排和多次数组拆分；`gaussian_filtered_halfspace_clip_coefficients` 还会为保留项重新投影与滤波二维协方差；`prepareGaussianPlyForThreeCamera` 也会重复校验并收集将被 SH 求值覆盖的源颜色。现在 `src/gaussian.rs` 新增共享内部单高斯计算单元和 `gaussian_prepare_raster` / `GaussianPreparedRaster`，在一次 WASM 调用内完成整条准备链路并直接复用已滤波的二维协方差求裁切系数；PLY 准备不再向光栅准备重复传入源颜色（仍由 `validateSource` 校验），独立 WASM 导出接口全部保留。

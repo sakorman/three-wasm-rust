@@ -14,7 +14,7 @@ export { gaussian_tile_bins } from '../../pkg/three_wasm_rust.js';
 export { gaussian_tile_depth_order } from '../../pkg/three_wasm_rust.js';
 export { gaussian_depth_order } from '../../pkg/three_wasm_rust.js';
 export { gaussian_pack_half_extents } from '../../pkg/three_wasm_rust.js';
-export { GaussianPreparedRaster, gaussian_prepare_raster } from '../../pkg/three_wasm_rust.js';
+export { GaussianPreparedRaster, gaussian_prepare_ply_raster, gaussian_prepare_raster } from '../../pkg/three_wasm_rust.js';
 export { gaussian_covariances_from_log_scales_rotations } from '../../pkg/three_wasm_rust.js';
 export { gaussian_model_camera_position } from '../../pkg/three_wasm_rust.js';
 export { gaussian_sh_colors } from '../../pkg/three_wasm_rust.js';

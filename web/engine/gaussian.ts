@@ -1,4 +1,4 @@
-import { gaussian_prepare_raster } from '../../pkg/three_wasm_rust.js';
+import { gaussian_prepare_raster, type GaussianPreparedRaster } from '../../pkg/three_wasm_rust.js';
 import { copyGaussianRasterTiles, createUniqueIdChecker } from './gaussianTiles.ts';
 
 export interface GaussianRasterCamera {
@@ -78,11 +78,42 @@ function checkInputShape({ centers, covariances, opacities, colors }: GaussianRa
   if (colors && colors.length !== centers.length) throw new Error('Gaussian colors must use one RGB triple per center');
 }
 
-function checkTileSize(tileSize: number | undefined, camera: GaussianRasterCamera): void {
+export function checkGaussianTileSize(tileSize: number | undefined, camera: GaussianRasterCamera): void {
   if (tileSize === undefined) return;
   if (!Number.isSafeInteger(tileSize) || tileSize <= 0) throw new Error('Gaussian tile size must be a positive safe integer');
   if (!Number.isSafeInteger(camera.width) || !Number.isSafeInteger(camera.height) || camera.width <= 0 || camera.height <= 0) {
     throw new Error('Gaussian tiled preparation requires positive integer viewport dimensions');
+  }
+}
+
+export function takePreparedGaussianRaster(
+  view: GaussianPreparedRaster,
+  hasClipPlane: boolean,
+  tileSize: number | undefined,
+): PreparedGaussianRaster {
+  try {
+    const clipCoefficients = hasClipPlane ? view.take_clip_coefficients() : undefined;
+    const packed = tileSize !== undefined ? view.take_tiles_packed() : undefined;
+    return {
+      originalIds: view.take_original_ids(),
+      screenCenters: view.take_screen_centers(),
+      screenCovariances: view.take_screen_covariances(),
+      opacities: view.take_opacities(),
+      colors: view.take_colors(),
+      depths: view.take_depths(),
+      halfExtents: view.take_half_extents(),
+      ...(clipCoefficients && { clipCoefficients }),
+      ...(packed && tileSize !== undefined && {
+        tiles: {
+          tileSize,
+          columns: view.tile_columns(),
+          rows: view.tile_rows(),
+          packed,
+        },
+      }),
+    };
+  } finally {
+    view.free();
   }
 }
 
@@ -106,7 +137,7 @@ function finiteF32(value: number, label: string, index: number): number {
  */
 export function prepareGaussianRaster(options: GaussianRasterPreparationOptions): PreparedGaussianRaster {
   checkInputShape(options);
-  checkTileSize(options.tileSize, options.camera);
+  checkGaussianTileSize(options.tileSize, options.camera);
   const { centers, covariances, opacities, cutoff, camera, clipPlane } = options;
   const view = gaussian_prepare_raster(
     centers,
@@ -128,30 +159,7 @@ export function prepareGaussianRaster(options: GaussianRasterPreparationOptions)
     clipPlane?.offset ?? 0,
     options.tileSize ?? 0,
   );
-  try {
-    const clipCoefficients = clipPlane ? view.take_clip_coefficients() : undefined;
-    const packed = options.tileSize !== undefined ? view.take_tiles_packed() : undefined;
-    return {
-      originalIds: view.take_original_ids(),
-      screenCenters: view.take_screen_centers(),
-      screenCovariances: view.take_screen_covariances(),
-      opacities: view.take_opacities(),
-      colors: view.take_colors(),
-      depths: view.take_depths(),
-      halfExtents: view.take_half_extents(),
-      ...(clipCoefficients && { clipCoefficients }),
-      ...(packed && options.tileSize !== undefined && {
-        tiles: {
-          tileSize: options.tileSize,
-          columns: view.tile_columns(),
-          rows: view.tile_rows(),
-          packed,
-        },
-      }),
-    };
-  } finally {
-    view.free();
-  }
+  return takePreparedGaussianRaster(view, clipPlane !== undefined, options.tileSize);
 }
 
 /**

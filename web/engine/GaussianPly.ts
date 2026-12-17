@@ -2,11 +2,13 @@ import {
   gaussian_compose_three_camera,
   gaussian_covariances_from_log_scales_rotations,
   gaussian_model_camera_position,
+  gaussian_prepare_ply_raster,
   gaussian_sh_colors,
   gaussian_transform_camera_space,
 } from '../../pkg/three_wasm_rust.js';
 import {
-  prepareGaussianRaster,
+  checkGaussianTileSize,
+  takePreparedGaussianRaster,
   type GaussianClipPlane,
   type GaussianRasterCamera,
   type PreparedGaussianRaster,
@@ -14,6 +16,7 @@ import {
 
 const MAX_HEADER_BYTES = 1 << 20;
 const MAX_SPLATS = 1_000_000;
+const EMPTY_F32 = new Float32Array(0);
 // Keep the WASM covariance working set bounded while retaining one synchronous decode API.
 // The chunk is large enough to avoid per-row calls, but caps log-scale/rotation temporaries
 // at 65,536 splats instead of scaling with the input model.
@@ -181,6 +184,15 @@ function finiteF32(value: number, label: string, index: number): number {
   return rounded;
 }
 
+function rethrowWithCovarianceOffset(error: unknown, offset: number): never {
+  // The WASM helper reports the local chunk index. Preserve the previous public
+  // error location after splitting the input into bounded working sets.
+  const message = error instanceof Error ? error.message : String(error);
+  const adjusted = message.replace(/splat (\d+)/g, (_, local: string) => `splat ${offset + Number(local)}`);
+  if (error instanceof Error) throw new Error(adjusted, { cause: error });
+  throw new Error(adjusted);
+}
+
 function sigmoid(value: number): number {
   if (value >= 0) return 1 / (1 + Math.exp(-value));
   const exponent = Math.exp(value);
@@ -311,12 +323,7 @@ export class GaussianPlyDecoder {
         if (chunk.length !== covarianceChunkCount * 6) throw new Error('Gaussian covariance helper returned an invalid length');
         covariances.set(chunk, covarianceChunkStart * 6);
       } catch (error) {
-        // The WASM helper reports the local chunk index. Preserve the previous public
-        // error location after splitting the input into bounded working sets.
-        const message = error instanceof Error ? error.message : String(error);
-        const adjusted = message.replace(/splat (\d+)/g, (_, local: string) => `splat ${covarianceChunkStart + Number(local)}`);
-        if (error instanceof Error) throw new Error(adjusted, { cause: error });
-        throw new Error(adjusted);
+        rethrowWithCovarianceOffset(error, covarianceChunkStart);
       }
       covarianceChunkStart += covarianceChunkCount;
       covarianceChunkCount = 0;
@@ -416,17 +423,45 @@ export function prepareGaussianPlyForThreeCamera({
 }: GaussianPlyThreeCameraOptions): PreparedGaussianRaster {
   const modelCameraPosition = modelCameraPositionFromThreeWorld(modelToWorld, threeCameraWorldPosition);
   const worldToCamera = composeThreeModelToPositiveZCamera(modelToWorld, threeWorldToView);
-  const geometry = transformGaussianPlyGeometry(source, worldToCamera);
-  // Source colors were already checked by validateSource() and are replaced by SH evaluation below.
-  const prepared = prepareGaussianRaster({ ...geometry, opacities: source.opacities,
-    cutoff, camera, filterVariance, clipPlane, tileSize });
+  validateSource(source);
+  checkGaussianTileSize(tileSize, camera);
+  const view = gaussian_prepare_ply_raster(
+    source.centers,
+    source.covariances,
+    source.opacities,
+    worldToCamera,
+    cutoff,
+    camera.focalX,
+    camera.focalY,
+    camera.principalX,
+    camera.principalY,
+    camera.near,
+    camera.far,
+    camera.width,
+    camera.height,
+    filterVariance ?? 0,
+    clipPlane !== undefined,
+    clipPlane?.normal ?? EMPTY_F32,
+    clipPlane?.offset ?? 0,
+    tileSize ?? 0,
+  );
+  const prepared = takePreparedGaussianRaster(view, clipPlane !== undefined, tileSize);
   // Geometry culling precedes direction normalization: a culled center may coincide with the camera.
   const count = prepared.originalIds.length, stride = 3 * (source.shDegree + 1) ** 2;
   const centers = new Float32Array(count * 3), coefficients = new Float32Array(count * stride);
   for (let index = 0; index < count; index++) {
     const id = prepared.originalIds[index];
-    for (let component = 0; component < 3; component++) centers[index * 3 + component] = source.centers[id * 3 + component];
-    for (let component = 0; component < stride; component++) coefficients[index * stride + component] = source.shCoefficients[id * stride + component];
+    const dstCenter = index * 3, srcCenter = id * 3;
+    centers[dstCenter] = source.centers[srcCenter];
+    centers[dstCenter + 1] = source.centers[srcCenter + 1];
+    centers[dstCenter + 2] = source.centers[srcCenter + 2];
+    let dst = index * stride, src = id * stride;
+    const end = dst + stride;
+    for (; dst < end; dst += 3, src += 3) {
+      coefficients[dst] = source.shCoefficients[src];
+      coefficients[dst + 1] = source.shCoefficients[src + 1];
+      coefficients[dst + 2] = source.shCoefficients[src + 2];
+    }
   }
   prepared.colors = gaussian_sh_colors(centers, coefficients, source.shDegree, modelCameraPosition);
   return prepared;

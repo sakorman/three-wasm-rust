@@ -312,23 +312,57 @@ pub fn gaussian_sh_colors(
         return Err("Gaussian SH coefficient count does not match centers and degree".into());
     }
     let mut result = Vec::with_capacity(centers.len());
-    for (index, center) in centers.as_chunks::<3>().0.iter().enumerate() {
-        if !center.iter().all(|value| value.is_finite()) {
-            return Err(format!("Gaussian SH center is non-finite at splat {index}"));
-        }
-        let basis = sh_basis(degree, center, camera_position, index)?;
-        let coefficient_offset = index * coefficient_count * 3;
-        for channel in 0..3 {
-            let mut color = 0.;
-            for (basis_index, basis_value) in basis.iter().take(coefficient_count).enumerate() {
-                let coefficient = coefficients[coefficient_offset + basis_index * 3 + channel];
+    if degree == 0 {
+        for (index, (center, dc)) in centers
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(coefficients.as_chunks::<3>().0)
+            .enumerate()
+        {
+            if !center.iter().all(|value| value.is_finite()) {
+                return Err(format!("Gaussian SH center is non-finite at splat {index}"));
+            }
+            for &coefficient in dc {
                 if !coefficient.is_finite() {
                     return Err(format!(
                         "Gaussian SH coefficient is non-finite at splat {index}"
                     ));
                 }
-                color += f64::from(coefficient) * basis_value;
+                result.push(finite_f32(
+                    (f64::from(coefficient) * SH_C0 + 0.5).max(0.),
+                    "Gaussian SH color is outside the finite f32 range",
+                )?);
             }
+        }
+        return Ok(result);
+    }
+    for (index, (center, splat_coefficients)) in centers
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(coefficients.chunks_exact(coefficient_count * 3))
+        .enumerate()
+    {
+        if !center.iter().all(|value| value.is_finite()) {
+            return Err(format!("Gaussian SH center is non-finite at splat {index}"));
+        }
+        let basis = sh_basis(degree, center, camera_position, index)?;
+        let mut rgb = [0_f64; 3];
+        for (&basis_value, triple) in basis[..coefficient_count]
+            .iter()
+            .zip(splat_coefficients.as_chunks::<3>().0)
+        {
+            if !triple[0].is_finite() || !triple[1].is_finite() || !triple[2].is_finite() {
+                return Err(format!(
+                    "Gaussian SH coefficient is non-finite at splat {index}"
+                ));
+            }
+            rgb[0] += f64::from(triple[0]) * basis_value;
+            rgb[1] += f64::from(triple[1]) * basis_value;
+            rgb[2] += f64::from(triple[2]) * basis_value;
+        }
+        for color in rgb {
             result.push(finite_f32(
                 (color + 0.5).max(0.),
                 "Gaussian SH color is outside the finite f32 range",
@@ -431,6 +465,113 @@ pub fn gaussian_model_camera_position(
         .collect()
 }
 
+fn affine_linear_translation(matrix: &Mat4) -> ([[f64; 3]; 3], [f64; 3]) {
+    let linear = [
+        [
+            f64::from(matrix[0]),
+            f64::from(matrix[4]),
+            f64::from(matrix[8]),
+        ],
+        [
+            f64::from(matrix[1]),
+            f64::from(matrix[5]),
+            f64::from(matrix[9]),
+        ],
+        [
+            f64::from(matrix[2]),
+            f64::from(matrix[6]),
+            f64::from(matrix[10]),
+        ],
+    ];
+    let translation = [
+        f64::from(matrix[12]),
+        f64::from(matrix[13]),
+        f64::from(matrix[14]),
+    ];
+    (linear, translation)
+}
+
+fn transform_one_splat_camera_space(
+    center: &[f32; 3],
+    covariance: &[f32; 6],
+    linear: &[[f64; 3]; 3],
+    translation: &[f64; 3],
+    index: usize,
+) -> Result<[f32; 9], String> {
+    let center = center.map(f64::from);
+    let transformed_center = [
+        (0..3)
+            .map(|axis| linear[0][axis] * center[axis])
+            .sum::<f64>()
+            + translation[0],
+        (0..3)
+            .map(|axis| linear[1][axis] * center[axis])
+            .sum::<f64>()
+            + translation[1],
+        (0..3)
+            .map(|axis| linear[2][axis] * center[axis])
+            .sum::<f64>()
+            + translation[2],
+    ];
+    let [xx, xy, xz, yy, yz, zz] = covariance.map(f64::from);
+    let covariance = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];
+    let transformed_covariance = |row: usize, column: usize| {
+        (0..3)
+            .map(|left| {
+                (0..3)
+                    .map(|right| {
+                        linear[row][left] * covariance[left][right] * linear[column][right]
+                    })
+                    .sum::<f64>()
+            })
+            .sum::<f64>()
+    };
+    let output = [
+        finite_f32(
+            transformed_center[0],
+            "transformed Gaussian center exceeds f32 range",
+        )?,
+        finite_f32(
+            transformed_center[1],
+            "transformed Gaussian center exceeds f32 range",
+        )?,
+        finite_f32(
+            transformed_center[2],
+            "transformed Gaussian center exceeds f32 range",
+        )?,
+        finite_f32(
+            transformed_covariance(0, 0),
+            "transformed Gaussian covariance exceeds f32 range",
+        )?,
+        finite_f32(
+            transformed_covariance(0, 1),
+            "transformed Gaussian covariance exceeds f32 range",
+        )?,
+        finite_f32(
+            transformed_covariance(0, 2),
+            "transformed Gaussian covariance exceeds f32 range",
+        )?,
+        finite_f32(
+            transformed_covariance(1, 1),
+            "transformed Gaussian covariance exceeds f32 range",
+        )?,
+        finite_f32(
+            transformed_covariance(1, 2),
+            "transformed Gaussian covariance exceeds f32 range",
+        )?,
+        finite_f32(
+            transformed_covariance(2, 2),
+            "transformed Gaussian covariance exceeds f32 range",
+        )?,
+    ];
+    if !valid_camera_covariance(&output[3..].try_into().unwrap()) {
+        return Err(format!(
+            "transformed Gaussian covariance is not positive definite in f32 at splat {index}"
+        ));
+    }
+    Ok(output)
+}
+
 /// Transform model-space Gaussian centers and covariances into camera space.
 ///
 /// `world_to_camera` is a column-major affine matrix for column vectors, matching
@@ -455,28 +596,7 @@ pub fn gaussian_transform_camera_space(
         );
     }
     let matrix = affine_camera_matrix(world_to_camera, "world-to-camera")?;
-    let linear = [
-        [
-            f64::from(matrix[0]),
-            f64::from(matrix[4]),
-            f64::from(matrix[8]),
-        ],
-        [
-            f64::from(matrix[1]),
-            f64::from(matrix[5]),
-            f64::from(matrix[9]),
-        ],
-        [
-            f64::from(matrix[2]),
-            f64::from(matrix[6]),
-            f64::from(matrix[10]),
-        ],
-    ];
-    let translation = [
-        f64::from(matrix[12]),
-        f64::from(matrix[13]),
-        f64::from(matrix[14]),
-    ];
+    let (linear, translation) = affine_linear_translation(matrix);
     for (index, (center, covariance)) in centers
         .as_chunks::<3>()
         .0
@@ -498,77 +618,8 @@ pub fn gaussian_transform_camera_space(
         .zip(covariances.as_chunks::<6>().0)
         .enumerate()
     {
-        let center = center.map(f64::from);
-        let transformed_center = [
-            (0..3)
-                .map(|axis| linear[0][axis] * center[axis])
-                .sum::<f64>()
-                + translation[0],
-            (0..3)
-                .map(|axis| linear[1][axis] * center[axis])
-                .sum::<f64>()
-                + translation[1],
-            (0..3)
-                .map(|axis| linear[2][axis] * center[axis])
-                .sum::<f64>()
-                + translation[2],
-        ];
-        let [xx, xy, xz, yy, yz, zz] = covariance.map(f64::from);
-        let covariance = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];
-        let transformed_covariance = |row: usize, column: usize| {
-            (0..3)
-                .map(|left| {
-                    (0..3)
-                        .map(|right| {
-                            linear[row][left] * covariance[left][right] * linear[column][right]
-                        })
-                        .sum::<f64>()
-                })
-                .sum::<f64>()
-        };
-        let output = [
-            finite_f32(
-                transformed_center[0],
-                "transformed Gaussian center exceeds f32 range",
-            )?,
-            finite_f32(
-                transformed_center[1],
-                "transformed Gaussian center exceeds f32 range",
-            )?,
-            finite_f32(
-                transformed_center[2],
-                "transformed Gaussian center exceeds f32 range",
-            )?,
-            finite_f32(
-                transformed_covariance(0, 0),
-                "transformed Gaussian covariance exceeds f32 range",
-            )?,
-            finite_f32(
-                transformed_covariance(0, 1),
-                "transformed Gaussian covariance exceeds f32 range",
-            )?,
-            finite_f32(
-                transformed_covariance(0, 2),
-                "transformed Gaussian covariance exceeds f32 range",
-            )?,
-            finite_f32(
-                transformed_covariance(1, 1),
-                "transformed Gaussian covariance exceeds f32 range",
-            )?,
-            finite_f32(
-                transformed_covariance(1, 2),
-                "transformed Gaussian covariance exceeds f32 range",
-            )?,
-            finite_f32(
-                transformed_covariance(2, 2),
-                "transformed Gaussian covariance exceeds f32 range",
-            )?,
-        ];
-        if !valid_camera_covariance(&output[3..].try_into().unwrap()) {
-            return Err(format!(
-                "transformed Gaussian covariance is not positive definite in f32 at splat {index}"
-            ));
-        }
+        let output =
+            transform_one_splat_camera_space(center, covariance, &linear, &translation, index)?;
         result.extend_from_slice(&output);
     }
     Ok(result)
@@ -1719,6 +1770,187 @@ impl GaussianPreparedRaster {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn prepare_supported_raster<'a>(
+    supported: &[u32],
+    center_at: impl Fn(usize, usize) -> &'a [f32; 3],
+    cov_at: impl Fn(usize, usize) -> &'a [f32; 6],
+    opacities: &[f32],
+    colors: &[f32],
+    cutoff: f32,
+    focal_x: f32,
+    focal_y: f32,
+    principal_x: f32,
+    principal_y: f32,
+    width: f64,
+    height: f64,
+    filter_variance: f32,
+    has_clip_plane: bool,
+    clip_normal: &[f32],
+    clip_offset: f32,
+    tile_size: f64,
+) -> Result<GaussianPreparedRaster, String> {
+    if [focal_x, focal_y, principal_x, principal_y]
+        .iter()
+        .any(|value| !value.is_finite())
+        || focal_x <= 0.
+        || focal_y <= 0.
+    {
+        return Err("camera intrinsics must be finite with positive focal lengths".into());
+    }
+    if !filter_variance.is_finite() || filter_variance < 0. {
+        return Err("Gaussian filter variance must be finite and nonnegative".into());
+    }
+    if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
+        return Err("Gaussian viewport dimensions must be finite and positive".into());
+    }
+
+    let fx = f64::from(focal_x);
+    let fy = f64::from(focal_y);
+    let px = f64::from(principal_x);
+    let py = f64::from(principal_y);
+    let variance = f64::from(filter_variance);
+    let supported_count = supported.len();
+
+    let mut cand_screen_centers = Vec::with_capacity(supported_count * 2);
+    let mut cand_depths = Vec::with_capacity(supported_count);
+    let mut cand_screen_covs = Vec::with_capacity(supported_count * 3);
+    for (local, &orig_id) in supported.iter().enumerate() {
+        let projected = project_one_splat(
+            center_at(local, orig_id as usize),
+            cov_at(local, orig_id as usize),
+            fx,
+            fy,
+            px,
+            py,
+            local,
+        )?;
+        cand_screen_centers.extend_from_slice(&[projected[0], projected[1]]);
+        cand_depths.push(projected[2]);
+        cand_screen_covs.extend_from_slice(&[projected[3], projected[4], projected[5]]);
+    }
+
+    let mut cand_filtered_covs = Vec::with_capacity(supported_count * 3);
+    let mut cand_filtered_opacities = Vec::with_capacity(supported_count);
+    let mut cand_half_extents = Vec::with_capacity(supported_count * 2);
+    let mut order = Vec::new();
+    for (local, (screen_cov, &orig_id)) in cand_screen_covs
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(supported)
+        .enumerate()
+    {
+        let filtered = filter_one_screen_covariance(
+            screen_cov,
+            opacities[orig_id as usize],
+            filter_variance,
+            variance,
+            local,
+        )?;
+        let cov_2d = [filtered[0], filtered[1], filtered[2]];
+        let filtered_opacity = filtered[3];
+        cand_filtered_covs.extend_from_slice(&cov_2d);
+        cand_filtered_opacities.push(filtered_opacity);
+        let bounds = bounds_for_one_splat(&cov_2d, filtered_opacity, cutoff);
+        cand_half_extents.extend_from_slice(&bounds);
+        if viewport_contains_splat(
+            cand_screen_centers[local * 2],
+            cand_screen_centers[local * 2 + 1],
+            bounds[0],
+            bounds[1],
+            width,
+            height,
+        ) {
+            order.push(local as u32);
+        }
+    }
+
+    let mut sort_scratch = vec![0_u32; order.len()];
+    stable_descending_depth_order(&cand_depths, &mut order, &mut sort_scratch);
+
+    let clip_coefficients = if has_clip_plane {
+        let (normal, offset) = validate_clip_plane(clip_normal, clip_offset)?;
+        let filtered_chunks = cand_filtered_covs.as_chunks::<3>().0;
+        let mut clips = Vec::with_capacity(order.len() * 3);
+        for (out_index, &local_id) in order.iter().enumerate() {
+            let local = local_id as usize;
+            let orig = supported[local] as usize;
+            let coeffs = clip_coefficients_from_screen_covariance(
+                center_at(local, orig),
+                cov_at(local, orig),
+                &filtered_chunks[local],
+                fx,
+                fy,
+                &normal,
+                offset,
+                out_index,
+            )?;
+            clips.extend_from_slice(&coeffs);
+        }
+        Some(clips)
+    } else {
+        None
+    };
+
+    let out_count = order.len();
+    let mut original_ids = Vec::with_capacity(out_count);
+    let mut screen_centers = Vec::with_capacity(out_count * 2);
+    let mut screen_covariances = Vec::with_capacity(out_count * 3);
+    let mut out_opacities = Vec::with_capacity(out_count);
+    let mut out_colors = Vec::with_capacity(out_count * 3);
+    let mut out_depths = Vec::with_capacity(out_count);
+    let mut out_half_extents = Vec::with_capacity(out_count * 2);
+
+    for &local_id in &order {
+        let local = local_id as usize;
+        let orig = supported[local];
+        original_ids.push(orig);
+        let c2 = local * 2;
+        let c3 = local * 3;
+        screen_centers.extend_from_slice(&cand_screen_centers[c2..c2 + 2]);
+        screen_covariances.extend_from_slice(&cand_filtered_covs[c3..c3 + 3]);
+        out_opacities.push(cand_filtered_opacities[local]);
+        if colors.is_empty() {
+            out_colors.extend_from_slice(&[1., 1., 1.]);
+        } else {
+            let col = orig as usize * 3;
+            out_colors.extend_from_slice(&colors[col..col + 3]);
+        }
+        out_depths.push(cand_depths[local]);
+        out_half_extents.extend_from_slice(&cand_half_extents[c2..c2 + 2]);
+    }
+
+    let (tile_columns, tile_rows, tiles_packed) = if tile_size != 0. {
+        let (columns, rows, packed) = bin_tile_indices(
+            &screen_centers,
+            &out_half_extents,
+            out_count,
+            |index| index as u32,
+            width,
+            height,
+            tile_size,
+        )?;
+        (columns, rows, Some(packed))
+    } else {
+        (0, 0, None)
+    };
+
+    Ok(GaussianPreparedRaster {
+        original_ids,
+        screen_centers,
+        screen_covariances,
+        opacities: out_opacities,
+        colors: out_colors,
+        depths: out_depths,
+        half_extents: out_half_extents,
+        clip_coefficients,
+        tiles_packed,
+        tile_columns,
+        tile_rows,
+    })
+}
+
 /// Prepare one compact camera view across culling, projection, filtering, sorting, clipping and tiling.
 /// Pass an empty `colors` slice to default retained splats to white `[1, 1, 1]`, and `tile_size = 0`
 /// to skip tile binning.
@@ -1803,168 +2035,144 @@ pub fn gaussian_prepare_raster(
             supported.push(index as u32);
         }
     }
-    if [focal_x, focal_y, principal_x, principal_y]
-        .iter()
-        .any(|value| !value.is_finite())
-        || focal_x <= 0.
-        || focal_y <= 0.
-    {
-        return Err("camera intrinsics must be finite with positive focal lengths".into());
-    }
-    if !filter_variance.is_finite() || filter_variance < 0. {
-        return Err("Gaussian filter variance must be finite and nonnegative".into());
-    }
-    if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
-        return Err("Gaussian viewport dimensions must be finite and positive".into());
-    }
-
-    let fx = f64::from(focal_x);
-    let fy = f64::from(focal_y);
-    let px = f64::from(principal_x);
-    let py = f64::from(principal_y);
-    let variance = f64::from(filter_variance);
     let center_chunks = centers.as_chunks::<3>().0;
     let cov_chunks = covariances.as_chunks::<6>().0;
-    let supported_count = supported.len();
+    prepare_supported_raster(
+        &supported,
+        |_, orig| &center_chunks[orig],
+        |_, orig| &cov_chunks[orig],
+        opacities,
+        colors,
+        cutoff,
+        focal_x,
+        focal_y,
+        principal_x,
+        principal_y,
+        width,
+        height,
+        filter_variance,
+        has_clip_plane,
+        clip_normal,
+        clip_offset,
+        tile_size,
+    )
+}
 
-    let mut cand_screen_centers = Vec::with_capacity(supported_count * 2);
-    let mut cand_depths = Vec::with_capacity(supported_count);
-    let mut cand_screen_covs = Vec::with_capacity(supported_count * 3);
-    for (local, &orig_id) in supported.iter().enumerate() {
-        let orig = orig_id as usize;
-        let projected = project_one_splat(
-            &center_chunks[orig],
-            &cov_chunks[orig],
-            fx,
-            fy,
-            px,
-            py,
-            local,
-        )?;
-        cand_screen_centers.extend_from_slice(&[projected[0], projected[1]]);
-        cand_depths.push(projected[2]);
-        cand_screen_covs.extend_from_slice(&[projected[3], projected[4], projected[5]]);
+/// Transform model-space PLY centers and covariances by `world_to_camera` and prepare one
+/// compact camera view in a single WASM call without returning intermediate full-scene arrays.
+#[allow(clippy::too_many_arguments)]
+#[wasm_bindgen]
+pub fn gaussian_prepare_ply_raster(
+    centers: &[f32],
+    covariances: &[f32],
+    opacities: &[f32],
+    world_to_camera: &[f32],
+    cutoff: f32,
+    focal_x: f32,
+    focal_y: f32,
+    principal_x: f32,
+    principal_y: f32,
+    near: f32,
+    far: f32,
+    width: f64,
+    height: f64,
+    filter_variance: f32,
+    has_clip_plane: bool,
+    clip_normal: &[f32],
+    clip_offset: f32,
+    tile_size: f64,
+) -> Result<GaussianPreparedRaster, String> {
+    if !centers.len().is_multiple_of(3)
+        || covariances.len() != centers.len() / 3 * 6
+        || opacities.len() != centers.len() / 3
+        || opacities.len() > MAX_SPLATS
+    {
+        return Err("expected xyz centers, six covariance values and one opacity per splat, at most 1000000 splats".into());
     }
-
-    let mut cand_filtered_covs = Vec::with_capacity(supported_count * 3);
-    let mut cand_filtered_opacities = Vec::with_capacity(supported_count);
-    let mut cand_half_extents = Vec::with_capacity(supported_count * 2);
-    let mut order = Vec::new();
-    for (local, (screen_cov, &orig_id)) in cand_screen_covs
+    let matrix = affine_camera_matrix(world_to_camera, "world-to-camera")?;
+    let (linear, translation) = affine_linear_translation(matrix);
+    if tile_size != 0. {
+        tile_dimensions(width, height, tile_size)?;
+    }
+    if !cutoff.is_finite() || cutoff <= 0. || cutoff > 1. {
+        return Err("Gaussian cutoff must be finite and in (0, 1]".into());
+    }
+    if opacities
+        .iter()
+        .any(|&value| !value.is_finite() || !(0. ..=1.).contains(&value))
+    {
+        return Err("Gaussian opacities must be finite values in [0, 1]".into());
+    }
+    if !valid_depth_clip_range(near, far) {
+        return Err("expected finite near > 0 and far >= near for Gaussian depth clipping".into());
+    }
+    for (index, (center, covariance)) in centers
         .as_chunks::<3>()
         .0
         .iter()
-        .zip(&supported)
+        .zip(covariances.as_chunks::<6>().0)
         .enumerate()
     {
-        let filtered = filter_one_screen_covariance(
-            screen_cov,
-            opacities[orig_id as usize],
-            filter_variance,
-            variance,
-            local,
-        )?;
-        let cov_2d = [filtered[0], filtered[1], filtered[2]];
-        let filtered_opacity = filtered[3];
-        cand_filtered_covs.extend_from_slice(&cov_2d);
-        cand_filtered_opacities.push(filtered_opacity);
-        let bounds = bounds_for_one_splat(&cov_2d, filtered_opacity, cutoff);
-        cand_half_extents.extend_from_slice(&bounds);
-        if viewport_contains_splat(
-            cand_screen_centers[local * 2],
-            cand_screen_centers[local * 2 + 1],
-            bounds[0],
-            bounds[1],
-            width,
-            height,
-        ) {
-            order.push(local as u32);
+        if !center.iter().all(|value| value.is_finite()) || !valid_camera_covariance(covariance) {
+            return Err(format!(
+                "invalid Gaussian center or covariance at splat {index}"
+            ));
         }
     }
-
-    let mut sort_scratch = vec![0_u32; order.len()];
-    stable_descending_depth_order(&cand_depths, &mut order, &mut sort_scratch);
-
-    let clip_coefficients = if has_clip_plane {
-        let (normal, offset) = validate_clip_plane(clip_normal, clip_offset)?;
-        let filtered_chunks = cand_filtered_covs.as_chunks::<3>().0;
-        let mut clips = Vec::with_capacity(order.len() * 3);
-        for (out_index, &local_id) in order.iter().enumerate() {
-            let local = local_id as usize;
-            let orig = supported[local] as usize;
-            let coeffs = clip_coefficients_from_screen_covariance(
-                &center_chunks[orig],
-                &cov_chunks[orig],
-                &filtered_chunks[local],
-                fx,
-                fy,
-                &normal,
-                offset,
-                out_index,
-            )?;
-            clips.extend_from_slice(&coeffs);
+    let near_f64 = f64::from(near);
+    let far_f64 = f64::from(far);
+    let mut supported = Vec::new();
+    let mut supported_centers = Vec::new();
+    let mut supported_covs = Vec::new();
+    for (index, ((center, covariance), &opacity)) in centers
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(covariances.as_chunks::<6>().0)
+        .zip(opacities)
+        .enumerate()
+    {
+        let transformed =
+            transform_one_splat_camera_space(center, covariance, &linear, &translation, index)?;
+        if opacity < cutoff || transformed[2] <= 0. {
+            continue;
         }
-        Some(clips)
-    } else {
-        None
-    };
-
-    let out_count = order.len();
-    let mut original_ids = Vec::with_capacity(out_count);
-    let mut screen_centers = Vec::with_capacity(out_count * 2);
-    let mut screen_covariances = Vec::with_capacity(out_count * 3);
-    let mut out_opacities = Vec::with_capacity(out_count);
-    let mut out_colors = Vec::with_capacity(out_count * 3);
-    let mut out_depths = Vec::with_capacity(out_count);
-    let mut out_half_extents = Vec::with_capacity(out_count * 2);
-
-    for &local_id in &order {
-        let local = local_id as usize;
-        let orig = supported[local];
-        original_ids.push(orig);
-        let c2 = local * 2;
-        let c3 = local * 3;
-        screen_centers.extend_from_slice(&cand_screen_centers[c2..c2 + 2]);
-        screen_covariances.extend_from_slice(&cand_filtered_covs[c3..c3 + 3]);
-        out_opacities.push(cand_filtered_opacities[local]);
-        if colors.is_empty() {
-            out_colors.extend_from_slice(&[1., 1., 1.]);
-        } else {
-            let col = orig as usize * 3;
-            out_colors.extend_from_slice(&colors[col..col + 3]);
+        let depth = f64::from(transformed[2]);
+        let radius = depth_support_radius(transformed[8], opacity, cutoff);
+        let lower = add_outward(depth, -radius, false);
+        let upper = add_outward(depth, radius, true);
+        if lower <= far_f64 && upper >= near_f64 {
+            supported.push(index as u32);
+            supported_centers.push([transformed[0], transformed[1], transformed[2]]);
+            supported_covs.push([
+                transformed[3],
+                transformed[4],
+                transformed[5],
+                transformed[6],
+                transformed[7],
+                transformed[8],
+            ]);
         }
-        out_depths.push(cand_depths[local]);
-        out_half_extents.extend_from_slice(&cand_half_extents[c2..c2 + 2]);
     }
-
-    let (tile_columns, tile_rows, tiles_packed) = if tile_size != 0. {
-        let (columns, rows, packed) = bin_tile_indices(
-            &screen_centers,
-            &out_half_extents,
-            out_count,
-            |index| index as u32,
-            width,
-            height,
-            tile_size,
-        )?;
-        (columns, rows, Some(packed))
-    } else {
-        (0, 0, None)
-    };
-
-    Ok(GaussianPreparedRaster {
-        original_ids,
-        screen_centers,
-        screen_covariances,
-        opacities: out_opacities,
-        colors: out_colors,
-        depths: out_depths,
-        half_extents: out_half_extents,
-        clip_coefficients,
-        tiles_packed,
-        tile_columns,
-        tile_rows,
-    })
+    prepare_supported_raster(
+        &supported,
+        |local, _| &supported_centers[local],
+        |local, _| &supported_covs[local],
+        opacities,
+        &[],
+        cutoff,
+        focal_x,
+        focal_y,
+        principal_x,
+        principal_y,
+        width,
+        height,
+        filter_variance,
+        has_clip_plane,
+        clip_normal,
+        clip_offset,
+        tile_size,
+    )
 }
 
 #[cfg(test)]
@@ -3198,6 +3406,118 @@ mod tests {
             width,
             height,
             0.,
+            false,
+            &[],
+            0.,
+            0.,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn fused_ply_preparation_matches_transform_and_raster_prepare() {
+        let centers = [
+            0., 0., -0.2, 0.1, 0., 1., 0., 0., 3.5, 10., 0., 1., 0., 0., 1.,
+        ];
+        let covariances = [
+            0.04, 0., 0., 0.04, 0., 0.25, 0.04, 0., 0., 0.04, 0., 0.25, 0.04, 0., 0., 0.04, 0.,
+            0.25, 0.04, 0., 0., 0.04, 0., 0.25, 0.04, 0., 0., 0.04, 0., 0.25,
+        ];
+        let opacities = [0.5, 0.8, 0.7, 0.9, 0.05];
+        let world_to_camera = [
+            0., 1., 0., 0., -1., 0., 0., 0., 0., 0., 1., 0., 0.25, -0.5, 1., 1.,
+        ];
+        let normal = [0.2, 0.1, -1.];
+        let transformed =
+            gaussian_transform_camera_space(&centers, &covariances, &world_to_camera).unwrap();
+        let cam_centers: Vec<f32> = transformed
+            .as_chunks::<9>()
+            .0
+            .iter()
+            .flat_map(|item| [item[0], item[1], item[2]])
+            .collect();
+        let cam_covs: Vec<f32> = transformed
+            .as_chunks::<9>()
+            .0
+            .iter()
+            .flat_map(|item| &item[3..9])
+            .copied()
+            .collect();
+        let mut expected = gaussian_prepare_raster(
+            &cam_centers,
+            &cam_covs,
+            &opacities,
+            &[],
+            0.1,
+            96.,
+            96.,
+            128.,
+            96.,
+            1.,
+            5.,
+            256.,
+            192.,
+            0.25,
+            true,
+            &normal,
+            -1.,
+            16.,
+        )
+        .unwrap();
+        let mut actual = gaussian_prepare_ply_raster(
+            &centers,
+            &covariances,
+            &opacities,
+            &world_to_camera,
+            0.1,
+            96.,
+            96.,
+            128.,
+            96.,
+            1.,
+            5.,
+            256.,
+            192.,
+            0.25,
+            true,
+            &normal,
+            -1.,
+            16.,
+        )
+        .unwrap();
+        assert_eq!(actual.take_original_ids(), expected.take_original_ids());
+        assert_eq!(actual.take_screen_centers(), expected.take_screen_centers());
+        assert_eq!(
+            actual.take_screen_covariances(),
+            expected.take_screen_covariances()
+        );
+        assert_eq!(actual.take_opacities(), expected.take_opacities());
+        assert_eq!(actual.take_depths(), expected.take_depths());
+        assert_eq!(actual.take_half_extents(), expected.take_half_extents());
+        assert_eq!(
+            actual.take_clip_coefficients(),
+            expected.take_clip_coefficients()
+        );
+        assert_eq!(actual.take_tiles_packed(), expected.take_tiles_packed());
+
+        // Invalid culled source covariance must still be rejected.
+        let mut bad_covs = covariances;
+        bad_covs[24] = 0.;
+        assert!(gaussian_prepare_ply_raster(
+            &centers,
+            &bad_covs,
+            &opacities,
+            &world_to_camera,
+            0.1,
+            96.,
+            96.,
+            128.,
+            96.,
+            1.,
+            5.,
+            256.,
+            192.,
+            0.25,
             false,
             &[],
             0.,
