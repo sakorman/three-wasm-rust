@@ -42,22 +42,30 @@ export interface GaussianUploadResourceStats {
 
 function cloneUpload(upload: PackedGaussianRasterUpload, encoding: GaussianConicEncoding): PackedGaussianRasterUpload {
   const recordCount = upload.originalIds.length;
-  if (upload.splatData.length !== recordCount * GAUSSIAN_RASTER_UPLOAD_STRIDE) {
+  const source = upload.splatData;
+  if (source.length !== recordCount * GAUSSIAN_RASTER_UPLOAD_STRIDE) {
     throw new Error('Gaussian upload records have inconsistent lengths');
   }
   const checkOriginalId = createUniqueIdChecker(upload.originalIds, 'Gaussian upload original IDs must be unique');
+  const splatData = new Float32Array(source.length);
+  const encodeCholesky = encoding === 'cholesky';
   for (let index = 0; index < recordCount; index++) {
     const record = index * GAUSSIAN_RASTER_UPLOAD_STRIDE;
     checkOriginalId(index);
-    for (let component = 0; component < GAUSSIAN_RASTER_UPLOAD_STRIDE; component++) {
-      if (!Number.isFinite(upload.splatData[record + component])) {
-        throw new Error(`Gaussian upload data must be finite at record ${index}`);
-      }
+    const c0 = source[record], c1 = source[record + 1];
+    const halfWidth = source[record + 2], halfHeight = source[record + 3];
+    const conicXX = source[record + 4], conicXY = source[record + 5], conicYY = source[record + 6];
+    const opacity = source[record + 7], c8 = source[record + 8], c9 = source[record + 9], c10 = source[record + 10];
+    const clipEnabled = source[record + 11];
+    const red = source[record + 12], green = source[record + 13], blue = source[record + 14];
+    if (
+      !Number.isFinite(c0) || !Number.isFinite(c1) || !Number.isFinite(halfWidth) || !Number.isFinite(halfHeight) ||
+      !Number.isFinite(conicXX) || !Number.isFinite(conicXY) || !Number.isFinite(conicYY) || !Number.isFinite(opacity) ||
+      !Number.isFinite(c8) || !Number.isFinite(c9) || !Number.isFinite(c10) || !Number.isFinite(clipEnabled) ||
+      !Number.isFinite(red) || !Number.isFinite(green) || !Number.isFinite(blue)
+    ) {
+      throw new Error(`Gaussian upload data must be finite at record ${index}`);
     }
-    const halfWidth = upload.splatData[record + 2], halfHeight = upload.splatData[record + 3];
-    const conicXX = upload.splatData[record + 4], conicXY = upload.splatData[record + 5], conicYY = upload.splatData[record + 6];
-    const opacity = upload.splatData[record + 7], clipEnabled = upload.splatData[record + 11];
-    const red = upload.splatData[record + 12], green = upload.splatData[record + 13], blue = upload.splatData[record + 14];
     if (halfWidth < 0 || halfHeight < 0 || opacity < 0 || opacity > 1) {
       throw new Error(`Gaussian upload extent or opacity is invalid at record ${index}`);
     }
@@ -66,18 +74,29 @@ function cloneUpload(upload: PackedGaussianRasterUpload, encoding: GaussianConic
     }
     if (clipEnabled !== 0 && clipEnabled !== 1) throw new Error(`Gaussian upload clip flag is invalid at record ${index}`);
     if (red < 0 || green < 0 || blue < 0) throw new Error(`Gaussian upload color is invalid at record ${index}`);
-  }
-  const splatData = upload.splatData.slice();
-  if (encoding === 'cholesky') {
-    for (let index = 0; index < recordCount; index++) {
-      const offset = index * GAUSSIAN_RASTER_UPLOAD_STRIDE + 4;
-      const a = splatData[offset], b = splatData[offset + 1], c = splatData[offset + 2];
-      const root = Math.sqrt(a);
+    splatData[record] = c0;
+    splatData[record + 1] = c1;
+    splatData[record + 2] = halfWidth;
+    splatData[record + 3] = halfHeight;
+    if (encodeCholesky) {
+      const root = Math.sqrt(conicXX);
       // f32 products fit exactly in Number. Subtract before division to retain the residual.
-      splatData[offset] = root;
-      splatData[offset + 1] = b / root;
-      splatData[offset + 2] = Math.sqrt((a * c - b * b) / a);
+      splatData[record + 4] = root;
+      splatData[record + 5] = conicXY / root;
+      splatData[record + 6] = Math.sqrt((conicXX * conicYY - conicXY * conicXY) / conicXX);
+    } else {
+      splatData[record + 4] = conicXX;
+      splatData[record + 5] = conicXY;
+      splatData[record + 6] = conicYY;
     }
+    splatData[record + 7] = opacity;
+    splatData[record + 8] = c8;
+    splatData[record + 9] = c9;
+    splatData[record + 10] = c10;
+    splatData[record + 11] = clipEnabled;
+    splatData[record + 12] = red;
+    splatData[record + 13] = green;
+    splatData[record + 14] = blue;
   }
   return {
     splatData,

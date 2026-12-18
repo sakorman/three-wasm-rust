@@ -2,6 +2,13 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-18 · 合并高斯上传校验、拷贝与 Cholesky 编码为单次遍历
+
+- `GaussianUploadBuffers` 内部的 `cloneUpload` 过去对 `upload.splatData` 依次执行三遍线性遍历：先按 15 元组外加内层有限性循环校验属性并重复索引，再调用 `slice()` 整段复制 `Float32Array`，最后再遍历全部记录计算并写回 `cholesky` 编码参数。现在在预先校验长度和唯一 `originalIds` 后，改用单次遍历按寄存器局部变量顺序读取 15 个分量、保持原有异常顺序完成校验、按目标编码写入新分配的 `Float32Array` 并在 `cholesky` 模式下直接以原 `f32` 乘积残差公式写入分解结果，避免三次遍历和中间回写。
+- Apple M5、Node 20.20.2、三轮预热与九轮 AB/BA 交替采样（对比基线 `2630bc3`，[原始对照](docs/benchmarks/2026-12-18-upload-clone.json)，合成 PLY 准备视图，含模拟 WebGL 缓冲 `cholesky` 编码与 `cpu` 瓦片存储，不含 PLY 解码、光栅准备与真实 GPU 上传）：10 万项（保留 68,572 项）`GaussianUploadBuffers.update` 整幅/瓦片中位数由 3.37→1.75 / 3.83→2.19 ms（同实现 10 万项控制组为 3.55→3.37 / 3.96→3.97 ms）；50 万项（保留 342,857 项，瓦片含 1,339,179 条引用）由 17.93→9.16 / 20.59→12.15 ms，打包阶段基本持平（17.74→17.25 / 19.91→19.69 ms），前后输出 SHA-256 逐字节一致且输入不变。
+- 144 项 Node 测试（含 `GaussianUploadBuffers` Cholesky 边界精度与异常优先级校验）、16 项 Chromium 高斯上传/瓦片存储与校验/Cholesky/PLY 绘制与上下文恢复浏览器测试、TypeScript strict、WASM 发行构建与 Vite 生产构建通过。尚未单独测量连续移动视角下的端到端浏览器 GC 峰值与真机 GPU 上传叠加耗时。复现命令为 `npx tsx tests/benchmarks/gaussian-upload-pack.ts 2630bc3 500000 9`。
+- 紧凑单遍写入与浏览端 3DGS 上传内存开销控制对照 [Spark 的 PackedSplats（MIT）](https://github.com/sparkjsdev/spark/blob/main/src/PackedSplats.ts) 与 [WebSplatter（arXiv:2602.03207，2026）](https://arxiv.org/abs/2602.03207)；此处未更改 `15×f32` 打包布局或引入 GPU 计算，仍保持完整深拷贝与同步校验语义。
+
 ## 2026-12-17 · 合并 PLY 相机空间变换与光栅准备并顺序求值 SH
 
 - `prepareGaussianPlyForThreeCamera` 过去先调用 `gaussian_transform_camera_space` 返回全部 `N` 项的 `9×f32` 打包数组，再在 JS 拆分并在 `prepareGaussianRaster` 中重新复制进 WASM 并重复校验协方差；`gaussian_sh_colors` 也对每个高斯按颜色通道执行三次跨步遍历，JS 侧逐标量拷贝 SH 系数。现在 `src/gaussian.rs` 新增共享的 `prepare_supported_raster` 与 `gaussian_prepare_ply_raster`，在单次 WASM 调用内完成整批变换校验并仅保留支持范围内候选进入投影与分箱；`gaussian_sh_colors` 增加 0 阶快速路径并对 1–3 阶改为单次顺序 RGB 累加（保持逐基函数 `f64` 累加顺序）；`GaussianPly.ts` 改用融合入口并按 RGB 三元组步进收集可见 SH 系数。
