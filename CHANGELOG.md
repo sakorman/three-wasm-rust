@@ -2,6 +2,16 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-21 · 优化高斯深度基数排序为单遍直方图、常数字节跳过与键值打包
+
+- `src/gaussian.rs` 中的 `gaussian_depth_order`、`gaussian_tile_depth_order` 与 `prepare_supported_raster` 过去分别执行固定四轮 8-bit LSB 基数排序，每轮重新计算直方图并间接查表 `depths[id]` 共 8 次，瓦片与视图准备路径还在每轮末尾整段 `copy_from_slice` 回写。现在三处统一复用共享实现：先单次线性遍历构建全部四个字节位的直方图并以首元素桶计数 `O(1)` 跳过全员相同的常数字节位；0 个活跃字节位直接返回，1 个活跃字节位单轮散布并零拷贝返回（瓦片按切片回写），2–4 个活跃字节位在首轮散布时打包 `(key << 32 | id)` 为紧凑 `u64`，后续中间轮次在双缓冲间顺序 ping-pong 消除对 `depths[]` 的随机间接访存，末轮直接将 `id` 散布写回 `order` 且无需额外拷贝；瓦片排序在各瓦片间复用同一 `DepthSortScratch`。
+- Apple M5、Node 20.20.2、五轮预热与九轮 AB/BA 交替采样（独立 WASM 实例对比基线 `5d03d2f`，[50 万项原始对照](docs/benchmarks/2026-12-21-sort-radix.json)，同步排序 API 含输入校验与 JS/WASM 复制，不含投影、上传与 GPU；50 万项同构建控制组 12 组偏差在 `-3.3%` 至 `+1.6%` 内）：
+  - 50 万项全局 / 瓦片（489 瓦片）中位数：`equal` 3.76→1.68 / 3.46→1.26 ms，`sorted` 4.75→3.31 / 4.86→2.37 ms，`late-inversion` 4.86→3.15 / 4.79→2.38 ms，`adjacent` 7.05→2.19 / 3.85→1.71 ms，`camera-range` 6.79→3.99 / 5.78→3.50 ms，`wide` 9.32→6.80 / 7.68→6.17 ms（全部 12 组提升 19.6%–68.9%，无退化）。
+  - 10 万项全局 / 瓦片（98 瓦片）同样在全部 12 组提升 19.4%–68.0%（如 `camera-range` 1.28→0.79 / 1.19→0.72 ms，`wide` 1.60→1.27 / 1.49→1.20 ms）。全部结果与独立稳定 JS 排序逐项一致且输入不变。
+  - 50 万项合成 PLY（保留 342,857 项）调用 `gaussian_prepare_ply_raster` 对比 `5d03d2f` WASM：整幅 65.18→63.73 ms（-2.2%），32px 瓦片 70.77→68.64 ms（-3.0%）。
+- 98 项 Rust 单元测试（含新增 0/1/2/3/4 活跃字节位及递减长度瓦片 `DepthSortScratch` 复用测试）、144 项 Node 测试、18 项 Chromium 高斯排序/瓦片/准备/PLY 绘制与混合浏览器测试、rustfmt、原生与 WASM Clippy、TypeScript strict 与生产构建通过。已知限制：活跃字节位 `≥ 3` 时全局排序临时需要最多 `2 × N × 8` 字节的 `u64` 打包缓冲（50 万项约 8 MB，返回后释放但 WASM 线性内存不会自动归还宿主机；瓦片排序仅按最大单瓦片长度分配并复用），且尚未测量真实模型连续移动视角下的端到端帧耗时与浏览器 GC。复现命令：`npx tsx tests/benchmarks/save-sort-baseline.ts <dir>` 后运行 `npx tsx tests/benchmarks/gaussian-sort.ts <dir> 500000 9`。
+- 浮点键字节级跳过与单遍直方图基数排序思路参考 [radsort（MIT / Apache-2.0）](https://github.com/JakubValtar/radsort)；浏览器端 3DGS 排序瓶颈与架构背景见 [WebSplatter（arXiv:2602.03207，2026）](https://arxiv.org/abs/2602.03207)；此处未引入外部 crate、GPU 计算着色器或近似免排序，仍保持确定性全 `f32` 稳定排序。
+
 ## 2026-12-18 · 合并高斯上传校验、拷贝与 Cholesky 编码为单次遍历
 
 - `GaussianUploadBuffers` 内部的 `cloneUpload` 过去对 `upload.splatData` 依次执行三遍线性遍历：先按 15 元组外加内层有限性循环校验属性并重复索引，再调用 `slice()` 整段复制 `Float32Array`，最后再遍历全部记录计算并写回 `cholesky` 编码参数。现在在预先校验长度和唯一 `originalIds` 后，改用单次遍历按寄存器局部变量顺序读取 15 个分量、保持原有异常顺序完成校验、按目标编码写入新分配的 `Float32Array` 并在 `cholesky` 模式下直接以原 `f32` 乘积残差公式写入分解结果，避免三次遍历和中间回写。

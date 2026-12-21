@@ -1451,28 +1451,133 @@ fn validate_tile_bin_ranges(
     Ok(offset_count)
 }
 
-fn stable_descending_depth_order(depths: &[f32], order: &mut [u32], scratch: &mut [u32]) {
-    if order.len() < 2 {
-        return;
+#[derive(Default)]
+struct DepthSortScratch {
+    ids: Vec<u32>,
+    pairs_a: Vec<u64>,
+    pairs_b: Vec<u64>,
+}
+
+fn prefix_sum(offsets: &mut [usize; 256]) {
+    let mut prefix = 0;
+    for count in offsets.iter_mut() {
+        let length = *count;
+        *count = prefix;
+        prefix += length;
     }
-    debug_assert!(scratch.len() >= order.len());
-    for shift in [0, 8, 16, 24] {
-        let mut offsets = [0_usize; 256];
-        for &id in order.iter() {
-            offsets[((descending_depth_key(depths[id as usize]) >> shift) & 255) as usize] += 1;
+}
+
+fn stable_descending_depth_order_in_place(
+    depths: &[f32],
+    order: &mut [u32],
+    scratch: &mut DepthSortScratch,
+) -> bool {
+    let len = order.len();
+    if len < 2 {
+        return false;
+    }
+    let mut counts = [[0_usize; 256]; 4];
+    for &id in order.iter() {
+        let key = descending_depth_key(depths[id as usize]);
+        counts[0][(key & 255) as usize] += 1;
+        counts[1][((key >> 8) & 255) as usize] += 1;
+        counts[2][((key >> 16) & 255) as usize] += 1;
+        counts[3][(key >> 24) as usize] += 1;
+    }
+    let first_key = descending_depth_key(depths[order[0] as usize]);
+    let mut active = [0_usize; 4];
+    let mut active_len = 0;
+    for (pass, offsets) in counts.iter().enumerate() {
+        if offsets[((first_key >> (pass * 8)) & 255) as usize] != len {
+            active[active_len] = pass;
+            active_len += 1;
         }
-        let mut prefix = 0;
-        for count in &mut offsets {
-            let length = *count;
-            *count = prefix;
-            prefix += length;
+    }
+    if active_len == 0 {
+        return false;
+    }
+    if active_len == 1 {
+        let pass = active[0];
+        let shift = pass * 8;
+        let offsets = &mut counts[pass];
+        prefix_sum(offsets);
+        if scratch.ids.len() < len {
+            scratch.ids.resize(len, 0);
         }
+        let dst = &mut scratch.ids[..len];
         for &id in order.iter() {
             let digit = ((descending_depth_key(depths[id as usize]) >> shift) & 255) as usize;
-            scratch[offsets[digit]] = id;
+            dst[offsets[digit]] = id;
             offsets[digit] += 1;
         }
-        order.copy_from_slice(&scratch[..order.len()]);
+        return true;
+    }
+
+    if scratch.pairs_a.len() < len {
+        scratch.pairs_a.resize(len, 0);
+    }
+    if active_len >= 3 && scratch.pairs_b.len() < len {
+        scratch.pairs_b.resize(len, 0);
+    }
+
+    let first_pass = active[0];
+    {
+        let shift = first_pass * 8;
+        let offsets = &mut counts[first_pass];
+        prefix_sum(offsets);
+        let dst = &mut scratch.pairs_a[..len];
+        for &id in order.iter() {
+            let key = descending_depth_key(depths[id as usize]);
+            let digit = ((key >> shift) & 255) as usize;
+            dst[offsets[digit]] = ((key as u64) << 32) | (id as u64);
+            offsets[digit] += 1;
+        }
+    }
+
+    let mut in_b = false;
+    for &pass in &active[1..active_len - 1] {
+        let shift = pass * 8 + 32;
+        let offsets = &mut counts[pass];
+        prefix_sum(offsets);
+        let (src, dst): (&[u64], &mut [u64]) = if in_b {
+            (&scratch.pairs_b[..len], &mut scratch.pairs_a[..len])
+        } else {
+            (&scratch.pairs_a[..len], &mut scratch.pairs_b[..len])
+        };
+        for &pair in src {
+            let digit = ((pair >> shift) & 255) as usize;
+            dst[offsets[digit]] = pair;
+            offsets[digit] += 1;
+        }
+        in_b = !in_b;
+    }
+
+    let last_pass = active[active_len - 1];
+    {
+        let shift = last_pass * 8 + 32;
+        let offsets = &mut counts[last_pass];
+        prefix_sum(offsets);
+        let src: &[u64] = if in_b {
+            &scratch.pairs_b[..len]
+        } else {
+            &scratch.pairs_a[..len]
+        };
+        for &pair in src {
+            let digit = ((pair >> shift) & 255) as usize;
+            order[offsets[digit]] = pair as u32;
+            offsets[digit] += 1;
+        }
+    }
+    false
+}
+
+fn stable_descending_depth_order(
+    depths: &[f32],
+    order: &mut [u32],
+    scratch: &mut DepthSortScratch,
+) {
+    if stable_descending_depth_order_in_place(depths, order, scratch) {
+        order.copy_from_slice(&scratch.ids[..order.len()]);
     }
 }
 
@@ -1494,14 +1599,9 @@ pub fn gaussian_tile_depth_order(
     let tile_count = tile_count as usize;
     let offset_count = validate_tile_bin_ranges(depths, tile_bins, tile_count)?;
     let offsets = &tile_bins[..offset_count];
-    let largest_tile = offsets
-        .windows(2)
-        .map(|window| (window[1] - window[0]) as usize)
-        .max()
-        .unwrap_or(0);
     let mut result = tile_bins.to_vec();
     let entries = &mut result[offset_count..];
-    let mut scratch = vec![0_u32; largest_tile];
+    let mut scratch = DepthSortScratch::default();
     for tile in 0..tile_count {
         let start = offsets[tile] as usize;
         let end = offsets[tile + 1] as usize;
@@ -1633,26 +1733,12 @@ pub fn gaussian_depth_order(depths: &[f32], indices: &[u32]) -> Result<Vec<u32>,
     if order.len() < 2 {
         return Ok(order);
     }
-    let mut scratch = vec![0; order.len()];
-    for shift in [0, 8, 16, 24] {
-        let mut offsets = [0_usize; 256];
-        for &id in &order {
-            offsets[((descending_depth_key(depths[id as usize]) >> shift) & 255) as usize] += 1;
-        }
-        let mut prefix = 0;
-        for count in &mut offsets {
-            let length = *count;
-            *count = prefix;
-            prefix += length;
-        }
-        for &id in &order {
-            let digit = ((descending_depth_key(depths[id as usize]) >> shift) & 255) as usize;
-            scratch[offsets[digit]] = id;
-            offsets[digit] += 1;
-        }
-        std::mem::swap(&mut order, &mut scratch);
+    let mut scratch = DepthSortScratch::default();
+    if stable_descending_depth_order_in_place(depths, &mut order, &mut scratch) {
+        Ok(scratch.ids)
+    } else {
+        Ok(order)
     }
-    Ok(order)
 }
 
 fn f32_to_half_outward(value: f32) -> Result<u16, String> {
@@ -1866,8 +1952,10 @@ fn prepare_supported_raster<'a>(
         }
     }
 
-    let mut sort_scratch = vec![0_u32; order.len()];
-    stable_descending_depth_order(&cand_depths, &mut order, &mut sort_scratch);
+    let mut sort_scratch = DepthSortScratch::default();
+    if stable_descending_depth_order_in_place(&cand_depths, &mut order, &mut sort_scratch) {
+        order = sort_scratch.ids;
+    }
 
     let clip_coefficients = if has_clip_plane {
         let (normal, offset) = validate_clip_plane(clip_normal, clip_offset)?;
@@ -3524,5 +3612,108 @@ mod tests {
             0.,
         )
         .is_err());
+    }
+
+    #[test]
+    fn radix_depth_order_handles_every_active_byte_count_and_tile_scratch_reuse() {
+        let reference = |depths: &[f32], ids: &[u32]| {
+            let mut expected = ids.to_vec();
+            expected.sort_by(|&a, &b| {
+                let da = depths[a as usize];
+                let db = depths[b as usize];
+                let fa = if da == 0. { 0. } else { da };
+                let fb = if db == 0. { 0. } else { db };
+                fb.total_cmp(&fa)
+            });
+            expected
+        };
+
+        // 0 active bytes (ties including +0 / -0) and each individual single active byte (0..4).
+        let base_bits: u32 = 0x4020_1008;
+        let single_byte_cases: Vec<Vec<f32>> = vec![
+            vec![0.0, -0.0, 0.0, -0.0],
+            vec![
+                f32::from_bits(base_bits | 0x0000_0001),
+                f32::from_bits(base_bits | 0x0000_00ff),
+                f32::from_bits(base_bits | 0x0000_0001),
+                f32::from_bits(base_bits | 0x0000_0040),
+            ],
+            vec![
+                f32::from_bits(base_bits | 0x0000_0100),
+                f32::from_bits(base_bits | 0x0000_ff00),
+                f32::from_bits(base_bits | 0x0000_0100),
+                f32::from_bits(base_bits | 0x0000_4000),
+            ],
+            vec![
+                f32::from_bits(base_bits | 0x0001_0000),
+                f32::from_bits(base_bits | 0x007f_0000),
+                f32::from_bits(base_bits | 0x0001_0000),
+                f32::from_bits(base_bits | 0x0020_0000),
+            ],
+            vec![-3.0, 3.0, -3.0, 1.0],
+        ];
+        for depths in &single_byte_cases {
+            let ids = [3, 1, 2, 0];
+            assert_eq!(
+                gaussian_depth_order(depths, &ids).unwrap(),
+                reference(depths, &ids)
+            );
+        }
+
+        // 2, 3, and 4 active bytes in descending tile sizes to exercise scratch shrink/reuse.
+        let mut tile_depths = Vec::new();
+        // Tile 0 (length 8, 4 active bytes: negative + positive + wide exponents)
+        let t0_start = tile_depths.len() as u32;
+        tile_depths.extend_from_slice(&[-100.5, 0.001, 42.25, -0.0, 0.0, 42.25, 1e6, -1e-5]);
+        let t0_end = tile_depths.len() as u32;
+        // Tile 1 (length 6, 3 active bytes: positive camera-range depths sharing top byte)
+        let t1_start = tile_depths.len() as u32;
+        tile_depths.extend_from_slice(&[2.1, 2.9, 2.5, 2.1, 3.7, 2.5]);
+        let t1_end = tile_depths.len() as u32;
+        // Tile 2 (length 5, 2 active bytes: bits 0..15 vary only)
+        let t2_start = tile_depths.len() as u32;
+        tile_depths.extend_from_slice(&[
+            f32::from_bits(0x4040_0001),
+            f32::from_bits(0x4040_ffff),
+            f32::from_bits(0x4040_0201),
+            f32::from_bits(0x4040_0001),
+            f32::from_bits(0x4040_0105),
+        ]);
+        let t2_end = tile_depths.len() as u32;
+        // Tile 3 (length 4, 1 active byte: single-pass scratch.ids smaller than prior tiles)
+        let t3_start = tile_depths.len() as u32;
+        tile_depths.extend_from_slice(&[
+            f32::from_bits(0x4040_0003),
+            f32::from_bits(0x4040_0001),
+            f32::from_bits(0x4040_0009),
+            f32::from_bits(0x4040_0003),
+        ]);
+        let t3_end = tile_depths.len() as u32;
+        // Tile 4 (length 3, 0 active bytes: ties including signed zeros)
+        let t4_start = tile_depths.len() as u32;
+        tile_depths.extend_from_slice(&[-0.0, 0.0, -0.0]);
+        let t4_end = tile_depths.len() as u32;
+
+        let tiles: Vec<Vec<u32>> = vec![
+            (t0_start..t0_end).rev().collect(),
+            (t1_start..t1_end).rev().collect(),
+            (t2_start..t2_end).rev().collect(),
+            (t3_start..t3_end).rev().collect(),
+            (t4_start..t4_end).rev().collect(),
+        ];
+        let mut packed = vec![0_u32];
+        for tile in &tiles {
+            packed.push(packed.last().unwrap() + tile.len() as u32);
+        }
+        for tile in &tiles {
+            packed.extend_from_slice(tile);
+        }
+        let sorted = gaussian_tile_depth_order(&tile_depths, &packed, tiles.len() as f64).unwrap();
+        let offset_count = tiles.len() + 1;
+        for (tile_index, tile) in tiles.iter().enumerate() {
+            let start = offset_count + sorted[tile_index] as usize;
+            let end = offset_count + sorted[tile_index + 1] as usize;
+            assert_eq!(&sorted[start..end], reference(&tile_depths, tile));
+        }
     }
 }
