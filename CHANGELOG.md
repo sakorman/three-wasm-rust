@@ -2,6 +2,15 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-22 · 展开 PLY 行解码属性读取并预展开高阶 SH 偏移表
+
+- `GaussianPlyDecoder.decode` 过去在逐顶点循环内为 14 个必选属性执行小循环读取 `PlyProperty` 对象、对 `DataView.getFloat32` 返回值重复调用 `finiteF32`（包含多余 `Math.fround`）并通过 `values` 暂存表再逐通道拷贝，对高阶 `f_rest_*` 也逐标量嵌套查询通道/基函数属性并调用 `finiteF32`。现在在循环外预提取 14 个字节偏移并构建系数主序 `Int32Array` 扁平偏移表 `restOffsets`，热循环中直接以标量局部变量读取 `DataView.getFloat32`、按 RGB 三元组展开高阶 SH 读取、合并有限性判断并直接写入目标 `Float32Array`（`f64→f32` 在写入类型化数组时等价舍入并随后检查溢出），仅在触发非有限异常时回扫 `required`/`sh.rest` 保留原有字段名、出错顺序与 `scratchBytes` 语义。
+- Apple M5、Node 20.20.2、三轮预热与九轮 AB/BA 交替采样（对比基线 `69b1833`，[50 万项原始对照](docs/benchmarks/2026-12-22-ply-decode.json)，同步 PLY 解码含输出数组分配与 WASM 协方差分块计算，不含 I/O、视图准备与 GPU；`69b1833` 同实现控制组 10 万项 SH0/SH3 为 10.84→10.41 / 22.92→23.06 ms，50 万项为 59.37→60.86 / 116.27→114.82 ms）：
+  - 10 万项非对齐混合布局中位数：SH0 由 10.30→6.65 ms（-35.4%），SH3 由 27.51→13.45 ms（-51.1%）。
+  - 50 万项非对齐混合布局（SH0 `32,500,420` B / SH3 `122,501,535` B）中位数：SH0 由 51.38→33.58 ms（-34.6%），SH3 由 111.51→62.42 ms（-44.0%）。两组全部输出与基线逐字节一致。
+- 144 项 Node 测试（含 `GaussianPlyDecoder` 分块内存/scratch 与非法字段顺序回归）、10 项 Chromium PLY 布局/渲染器/恢复与视口上限浏览器测试、TypeScript strict、WASM 发行构建与 Vite 生产构建通过。已知限制：同步解码仍需预先分配完整 `ArrayBuffer` 并在单线程执行（未涉及流式分片或 Worker 解析），且约 21 ms（50 万项）的 WASM 对数尺度/四元数转协方差计算未在本项调整；尚未测量浏览器真实 `.ply` 文件端到端加载与 GC 峰值。复现命令：`npx tsx tests/benchmarks/ply-decode.ts 69b1833 500000 9`。
+- 浏览器端 PLY 属性偏移预映射与 `DataView` 扁平化读取对照 [PlayCanvas Engine 的 PLY 解析器（MIT）](https://github.com/playcanvas/engine) 与 [GaussianSplats3D（MIT）](https://github.com/mkkellogg/GaussianSplats3D)；此处仅优化既有同步解码路径与错误回溯逻辑，未引入外部依赖或压缩格式。
+
 ## 2026-12-21 · 优化高斯深度基数排序为单遍直方图、常数字节跳过与键值打包
 
 - `src/gaussian.rs` 中的 `gaussian_depth_order`、`gaussian_tile_depth_order` 与 `prepare_supported_raster` 过去分别执行固定四轮 8-bit LSB 基数排序，每轮重新计算直方图并间接查表 `depths[id]` 共 8 次，瓦片与视图准备路径还在每轮末尾整段 `copy_from_slice` 回写。现在三处统一复用共享实现：先单次线性遍历构建全部四个字节位的直方图并以首元素桶计数 `O(1)` 跳过全员相同的常数字节位；0 个活跃字节位直接返回，1 个活跃字节位单轮散布并零拷贝返回（瓦片按切片回写），2–4 个活跃字节位在首轮散布时打包 `(key << 32 | id)` 为紧凑 `u64`，后续中间轮次在双缓冲间顺序 ping-pong 消除对 `depths[]` 的随机间接访存，末轮直接将 `id` 散布写回 `order` 且无需额外拷贝；瓦片排序在各瓦片间复用同一 `DepthSortScratch`。

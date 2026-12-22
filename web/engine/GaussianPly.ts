@@ -239,6 +239,29 @@ function shProperties(header: GaussianPlyHeader): { degree: GaussianShDegree; re
   return { degree: 0, rest: [] };
 }
 
+function throwNonFiniteRequired(view: DataView, record: number, required: readonly PlyProperty[], index: number): never {
+  for (let field = 0; field < required.length; field++) {
+    const property = required[field];
+    finiteF32(view.getFloat32(record + property.offset, true), property.name, index);
+  }
+  throw new Error(`Gaussian PLY vertex ${index} has non-finite data`);
+}
+
+function throwNonFiniteRest(
+  view: DataView,
+  record: number,
+  rest: readonly PlyProperty[],
+  coefficientsPerChannel: number,
+  basis: number,
+  index: number,
+): never {
+  for (let channel = 0; channel < 3; channel++) {
+    const property = rest[channel * coefficientsPerChannel + basis];
+    finiteF32(view.getFloat32(record + property.offset, true), property.name, index);
+  }
+  throw new Error(`Gaussian PLY SH coefficient at vertex ${index} is non-finite`);
+}
+
 /**
  * Decode the binary little-endian PLY layout emitted by the original 3D Gaussian Splatting
  * training code. It activates log scales, opacity and quaternion rotation through the WASM
@@ -268,69 +291,127 @@ export class GaussianPlyDecoder {
 
   decode(buffer: ArrayBuffer): GaussianPlySource {
     const header = parseHeader(buffer);
-  const required = ['x', 'y', 'z', 'f_dc_0', 'f_dc_1', 'f_dc_2', 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3']
-    .map(name => requiredFloat(header, name));
-  const sh = shProperties(header);
-  const coefficientsPerChannel = sh.rest.length / 3;
-  const requiredBytes = header.bodyOffset + header.count * header.stride;
-  if (!Number.isSafeInteger(requiredBytes) || requiredBytes > buffer.byteLength) throw new Error('Gaussian PLY vertex data is truncated');
-  const view = new DataView(buffer);
-  const centers = new Float32Array(header.count * 3);
-  const covariances = new Float32Array(header.count * 6);
-  const opacities = new Float32Array(header.count);
-  const colors = new Float32Array(header.count * 3);
-  const coefficientStride = (sh.degree + 1) ** 2 * 3;
-  const shCoefficients = new Float32Array(header.count * coefficientStride);
-  const covarianceChunkSize = Math.min(header.count, GAUSSIAN_PLY_COVARIANCE_CHUNK_SIZE);
-  this.ensureScratch(covarianceChunkSize);
-  const { values, logScales, rotations } = this;
-  let covarianceChunkStart = 0, covarianceChunkCount = 0;
-  // Reuse one row of scalar scratch space instead of allocating arrays per vertex.
-  const colorLabels = ['degree-zero red', 'degree-zero green', 'degree-zero blue'];
-  for (let index = 0; index < header.count; index++) {
-    const record = header.bodyOffset + index * header.stride;
-    for (let field = 0; field < required.length; field++) {
-      const property = required[field];
-      values[field] = finiteF32(view.getFloat32(record + property.offset, true), property.name, index);
-    }
-    const vectorOffset = index * 3, coefficientOffset = index * coefficientStride;
-    const chunkOffset = covarianceChunkCount * 3;
-    for (let channel = 0; channel < 3; channel++) {
-      centers[vectorOffset + channel] = values[channel];
-      logScales[chunkOffset + channel] = values[7 + channel];
-      const dc = values[3 + channel];
-      shCoefficients[coefficientOffset + channel] = dc;
-      colors[vectorOffset + channel] = finiteF32(Math.max(0, dc * SH_C0 + .5), colorLabels[channel], index);
-    }
-    const rotationOffset = covarianceChunkCount * 4;
-    for (let component = 0; component < 4; component++) rotations[rotationOffset + component] = values[10 + component];
-    opacities[index] = finiteF32(sigmoid(values[6]), 'activated opacity', index);
-    // Trained PLY stores all red coefficients, then green, then blue (excluding DC).
+    const required = ['x', 'y', 'z', 'f_dc_0', 'f_dc_1', 'f_dc_2', 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3']
+      .map(name => requiredFloat(header, name));
+    const sh = shProperties(header);
+    const coefficientsPerChannel = sh.rest.length / 3;
+    const requiredBytes = header.bodyOffset + header.count * header.stride;
+    if (!Number.isSafeInteger(requiredBytes) || requiredBytes > buffer.byteLength) throw new Error('Gaussian PLY vertex data is truncated');
+    const view = new DataView(buffer);
+    const centers = new Float32Array(header.count * 3);
+    const covariances = new Float32Array(header.count * 6);
+    const opacities = new Float32Array(header.count);
+    const colors = new Float32Array(header.count * 3);
+    const coefficientStride = (sh.degree + 1) ** 2 * 3;
+    const shCoefficients = new Float32Array(header.count * coefficientStride);
+    const covarianceChunkSize = Math.min(header.count, GAUSSIAN_PLY_COVARIANCE_CHUNK_SIZE);
+    this.ensureScratch(covarianceChunkSize);
+    const { logScales, rotations } = this;
+    const restCount = sh.rest.length;
+    const restOffsets = new Int32Array(restCount);
     for (let basis = 0; basis < coefficientsPerChannel; basis++) {
       for (let channel = 0; channel < 3; channel++) {
-        const property = sh.rest[channel * coefficientsPerChannel + basis];
-        shCoefficients[coefficientOffset + (basis + 1) * 3 + channel]
-          = finiteF32(view.getFloat32(record + property.offset, true), property.name, index);
+        restOffsets[basis * 3 + channel] = sh.rest[channel * coefficientsPerChannel + basis].offset;
       }
     }
-    covarianceChunkCount++;
-    if (covarianceChunkCount === covarianceChunkSize || index + 1 === header.count) {
-      try {
-        const chunk = gaussian_covariances_from_log_scales_rotations(
-          logScales.subarray(0, covarianceChunkCount * 3),
-          rotations.subarray(0, covarianceChunkCount * 4),
-        );
-        if (chunk.length !== covarianceChunkCount * 6) throw new Error('Gaussian covariance helper returned an invalid length');
-        covariances.set(chunk, covarianceChunkStart * 6);
-      } catch (error) {
-        rethrowWithCovarianceOffset(error, covarianceChunkStart);
+    const offsetX = required[0].offset, offsetY = required[1].offset, offsetZ = required[2].offset;
+    const offsetDc0 = required[3].offset, offsetDc1 = required[4].offset, offsetDc2 = required[5].offset;
+    const offsetOpacity = required[6].offset;
+    const offsetScale0 = required[7].offset, offsetScale1 = required[8].offset, offsetScale2 = required[9].offset;
+    const offsetRot0 = required[10].offset, offsetRot1 = required[11].offset, offsetRot2 = required[12].offset, offsetRot3 = required[13].offset;
+    let covarianceChunkStart = 0, covarianceChunkCount = 0;
+    for (let index = 0; index < header.count; index++) {
+      const record = header.bodyOffset + index * header.stride;
+      const x = view.getFloat32(record + offsetX, true);
+      const y = view.getFloat32(record + offsetY, true);
+      const z = view.getFloat32(record + offsetZ, true);
+      const dc0 = view.getFloat32(record + offsetDc0, true);
+      const dc1 = view.getFloat32(record + offsetDc1, true);
+      const dc2 = view.getFloat32(record + offsetDc2, true);
+      const rawOpacity = view.getFloat32(record + offsetOpacity, true);
+      const scale0 = view.getFloat32(record + offsetScale0, true);
+      const scale1 = view.getFloat32(record + offsetScale1, true);
+      const scale2 = view.getFloat32(record + offsetScale2, true);
+      const rot0 = view.getFloat32(record + offsetRot0, true);
+      const rot1 = view.getFloat32(record + offsetRot1, true);
+      const rot2 = view.getFloat32(record + offsetRot2, true);
+      const rot3 = view.getFloat32(record + offsetRot3, true);
+      if (
+        !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)
+        || !Number.isFinite(dc0) || !Number.isFinite(dc1) || !Number.isFinite(dc2)
+        || !Number.isFinite(rawOpacity)
+        || !Number.isFinite(scale0) || !Number.isFinite(scale1) || !Number.isFinite(scale2)
+        || !Number.isFinite(rot0) || !Number.isFinite(rot1) || !Number.isFinite(rot2) || !Number.isFinite(rot3)
+      ) {
+        throwNonFiniteRequired(view, record, required, index);
       }
-      covarianceChunkStart += covarianceChunkCount;
-      covarianceChunkCount = 0;
+      const vectorOffset = index * 3, coefficientOffset = index * coefficientStride;
+      const chunkOffset = covarianceChunkCount * 3, rotationOffset = covarianceChunkCount * 4;
+      centers[vectorOffset] = x;
+      centers[vectorOffset + 1] = y;
+      centers[vectorOffset + 2] = z;
+      logScales[chunkOffset] = scale0;
+      logScales[chunkOffset + 1] = scale1;
+      logScales[chunkOffset + 2] = scale2;
+      rotations[rotationOffset] = rot0;
+      rotations[rotationOffset + 1] = rot1;
+      rotations[rotationOffset + 2] = rot2;
+      rotations[rotationOffset + 3] = rot3;
+      const activatedOpacity = sigmoid(rawOpacity);
+      opacities[index] = activatedOpacity;
+      if (!Number.isFinite(opacities[index])) {
+        throw new Error(`Gaussian PLY activated opacity exceeds f32 range at vertex ${index}`);
+      }
+      shCoefficients[coefficientOffset] = dc0;
+      shCoefficients[coefficientOffset + 1] = dc1;
+      shCoefficients[coefficientOffset + 2] = dc2;
+      const red = dc0 * SH_C0 + 0.5;
+      const green = dc1 * SH_C0 + 0.5;
+      const blue = dc2 * SH_C0 + 0.5;
+      colors[vectorOffset] = red > 0 ? red : 0;
+      colors[vectorOffset + 1] = green > 0 ? green : 0;
+      colors[vectorOffset + 2] = blue > 0 ? blue : 0;
+      if (!Number.isFinite(colors[vectorOffset])) {
+        throw new Error(`Gaussian PLY degree-zero red exceeds f32 range at vertex ${index}`);
+      }
+      if (!Number.isFinite(colors[vectorOffset + 1])) {
+        throw new Error(`Gaussian PLY degree-zero green exceeds f32 range at vertex ${index}`);
+      }
+      if (!Number.isFinite(colors[vectorOffset + 2])) {
+        throw new Error(`Gaussian PLY degree-zero blue exceeds f32 range at vertex ${index}`);
+      }
+      if (restCount > 0) {
+        let dst = coefficientOffset + 3;
+        for (let offset = 0; offset < restCount; offset += 3, dst += 3) {
+          const r = view.getFloat32(record + restOffsets[offset], true);
+          const g = view.getFloat32(record + restOffsets[offset + 1], true);
+          const b = view.getFloat32(record + restOffsets[offset + 2], true);
+          if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+            throwNonFiniteRest(view, record, sh.rest, coefficientsPerChannel, offset / 3, index);
+          }
+          shCoefficients[dst] = r;
+          shCoefficients[dst + 1] = g;
+          shCoefficients[dst + 2] = b;
+        }
+      }
+      covarianceChunkCount++;
+      if (covarianceChunkCount === covarianceChunkSize || index + 1 === header.count) {
+        try {
+          const chunk = gaussian_covariances_from_log_scales_rotations(
+            logScales.subarray(0, covarianceChunkCount * 3),
+            rotations.subarray(0, covarianceChunkCount * 4),
+          );
+          if (chunk.length !== covarianceChunkCount * 6) throw new Error('Gaussian covariance helper returned an invalid length');
+          covariances.set(chunk, covarianceChunkStart * 6);
+        } catch (error) {
+          rethrowWithCovarianceOffset(error, covarianceChunkStart);
+        }
+        covarianceChunkStart += covarianceChunkCount;
+        covarianceChunkCount = 0;
+      }
     }
+    return { centers, covariances, opacities, colors, shDegree: sh.degree, shCoefficients };
   }
-  return { centers, covariances, opacities, colors, shDegree: sh.degree, shCoefficients };
-}
 
   /** Release reusable decode scratch while leaving the decoder usable for later loads. */
   clear(): void {

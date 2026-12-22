@@ -1,0 +1,75 @@
+{
+  "baselineSha": "69b1833db2b8495d9f4833e472829fd6b5b04071",
+  "baselineParserSha256": "93ee9b38ac7e12aa805e3c0d602e53d91562b9cd42e269e7485341e8d323dd54",
+  "currentParserSha256": "3416dab3b923f2dc2014e449042fdd288a2258f73f11bbed429dcdd1892e0a8f",
+  "wasmSha256": "c957c550a57ba40b8efebb9408bd2c914ccb1199cec3241d4e7acd43e51fd310",
+  "node": "v20.20.2",
+  "platform": "darwin",
+  "arch": "arm64",
+  "cpu": "Apple M5",
+  "warmup": 3,
+  "rounds": 9,
+  "scope": "Synchronous PLY decode including output allocation and WASM covariance; excludes I/O, WASM init, view preparation and GPU. Shared warmed WASM instance; not a memory benchmark",
+  "results": [
+    {
+      "degree": 0,
+      "count": 500000,
+      "inputBytes": 32500420,
+      "before": [
+        51.24762499999997,
+        55.52083300000004,
+        50.82266600000003,
+        56.15358299999991,
+        63.20079199999998,
+        50.47500000000002,
+        51.28362500000003,
+        51.400666,
+        51.38045800000009
+      ],
+      "after": [
+        40.943084,
+        31.994041999999922,
+        32.11929199999997,
+        32.21733300000005,
+        39.14083299999993,
+        31.706457999999998,
+        33.57841600000006,
+        35.754208999999946,
+        33.74791600000003
+      ],
+      "baselineMedianMs": 51.38045800000009,
+      "currentMedianMs": 33.57841600000006,
+      "identicalBytes": true
+    },
+    {
+      "degree": 3,
+      "count": 500000,
+      "inputBytes": 122501535,
+      "before": [
+        114.25675000000001,
+        110.76225000000022,
+        109.84841700000015,
+        114.9262920000001,
+        113.01600000000008,
+        111.09462500000018,
+        111.51441700000032,
+        111.25833300000022,
+        111.93970799999988
+      ],
+      "after": [
+        74.04154199999994,
+        61.75554199999988,
+        64.31508399999984,
+        65.99508400000013,
+        61.95895799999971,
+        62.2448330000002,
+        62.064332999999806,
+        64.56420799999978,
+        62.41670899999963
+      ],
+      "baselineMedianMs": 111.51441700000032,
+      "currentMedianMs": 62.41670899999963,
+      "identicalBytes": true
+    }
+  ]
+}
