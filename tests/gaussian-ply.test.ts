@@ -359,3 +359,41 @@ test('prepared PLY views own their attributes independently of sources and other
     assert.throws(() => prepareGaussianPlyForThreeCamera(invalid), /opacit/);
   }
 });
+
+test('PLY view preparation crosses SH evaluation chunk boundaries and preserves retained splat error indices', () => {
+  const count = 8197, degree = 3, stride = 3 * (degree + 1) ** 2;
+  const source = {
+    centers: new Float32Array(count * 3),
+    covariances: new Float32Array(count * 6),
+    opacities: new Float32Array(count).fill(0.7),
+    colors: new Float32Array(count * 3).fill(0.5),
+    shDegree: 3 as const,
+    shCoefficients: new Float32Array(count * stride),
+  };
+  for (let i = 0; i < count; i++) {
+    source.centers.set([((i % 97) - 48) * 0.01, ((Math.floor(i / 97) % 89) - 44) * 0.01, 2 + i * 0.0001], i * 3);
+    source.covariances.set([0.002, 0, 0, 0.002, 0, 0.002], i * 6);
+    for (let j = 0; j < stride; j++) source.shCoefficients[i * stride + j] = ((i + j) % 11 - 5) / 32;
+  }
+  const options = {
+    source,
+    modelToWorld: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+    threeWorldToView: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -5, 1]),
+    threeCameraWorldPosition: new Float32Array([0, 0, 5]),
+    cutoff: 0.01,
+    camera: { focalX: 256, focalY: 256, principalX: 256, principalY: 160, near: 0.1, far: 10, width: 512, height: 320 },
+  };
+  // Coincide the camera position parameter with a retained splat in the second SH chunk (index >= 8192).
+  const prepared = prepareGaussianPlyForThreeCamera(options);
+  assert.equal(prepared.originalIds.length, count);
+  const targetSplat = 8195;
+  const origId = prepared.originalIds[targetSplat];
+  assert.throws(() => prepareGaussianPlyForThreeCamera({
+    ...options,
+    threeCameraWorldPosition: source.centers.slice(origId * 3, origId * 3 + 3),
+  }), new RegExp(`coincides with splat ${targetSplat}\\b`));
+  // Check unrolled validation catches tail components at exact indices.
+  const badSh = source.shCoefficients.length - 1;
+  source.shCoefficients[badSh] = Infinity;
+  assert.throws(() => prepareGaussianPlyForThreeCamera(options), new RegExp(`component ${badSh}\\b`));
+});

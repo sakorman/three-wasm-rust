@@ -2,6 +2,18 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-23 · 分块收集 PLY 保留高阶 SH 属性并跳过 0 阶 WASM 往返
+
+- `prepareGaussianPlyForThreeCamera` 过去在 `shDegree === 0` 时仍分配并收集全部保留高斯的 `centers` 与 `shCoefficients` 再跨越 WASM 边界调用 `gaussian_sh_colors`；在 `shDegree >= 1` 时也整批分配最多 65.8 MB（50 万项 SH3 保留 342,857 项）的临时 `coefficients` 数组并在 JS 中按 3 浮点数步进拷贝，随后一次性复制到 WASM 内存；`validateSource` 对至多 2,400 万个 `shCoefficients` 分量也以单元素循环调用 `Number.isFinite`。现在：
+  - `validateSource` 对 `opacities`、`colors` 和 `shCoefficients` 改用 4 路展开区间检查并在命中非法值时回退精确索引扫描，保持原有错误位置与提示文案；
+  - `shDegree === 0` 直接按保留 ID 从 `source.shCoefficients` 计算非负线性 RGB 并检查 `f32` 溢出，省去 `centers`/`coefficients` 临时分配与 WASM 往返；
+  - `shDegree >= 1` 改用上限 `GAUSSIAN_PLY_SH_CHUNK_SIZE = 8192` 的分块工作区循环送入 `gaussian_sh_colors`（SH3 临时缓冲由 65.8 MB 降至 1.57 MB，并通过 `rethrowWithSplatOffset` 保持全局保留下标报错），1/3 阶且 8 字节对齐时借助 `Float64Array` 视图按 6/24 个双字展开收集，避免逐三元组循环开销与尾部 `.subarray()` 调用。
+- Apple M5、Node 20.20.2、三轮预热与九轮 AB/BA 交替采样（对比基线 `94cd64a`，[50 万项原始对照](docs/benchmarks/2026-12-23-ply-view.json)，同步 PLY 视图准备，不含解码、上传与 GPU；`94cd64a` 同实现 50 万项控制组 4 组偏差均在 1% 内：SH0 `69.19→68.92 / 74.06→73.31 ms`，SH3 `141.50→141.39 / 146.64→146.52 ms`）：
+  - 10 万项（保留 68,572 项）整幅 / 32px 瓦片中位数：SH0 由 15.36→12.97 / 14.49→13.31 ms（-15.5% / -8.2%），SH3 由 27.56→21.78 / 29.41→23.13 ms（-21.0% / -21.4%）。
+  - 50 万项（保留 342,857 项）整幅 / 32px 瓦片中位数：SH0 由 75.23→68.48 / 76.94→71.07 ms（-9.0% / -7.6%），SH3 由 159.36→122.70 / 164.31→127.98 ms（-23.0% / -22.1%）。所有对照组输出逐项一致、源数据不变，直接源码切片均为 0 B。
+- 145 项 Node 测试（含新增跨 8,192 分块 SH3 边界、`coincides with splat 8195` 全局错误下标及尾部非有限校验回归）、12 项 Chromium 高斯 PLY 布局/视图准备/颜色剔除/渲染器/上下文恢复与视口上限浏览器测试、TypeScript strict、WASM 发行构建与 Vite 生产构建通过。已知限制：SH3 50 万项分 42 块调用 `gaussian_sh_colors` 使 `wasm-bindgen` 内部返回胶水 `HEAPF32.subarray` 次数由 10 升至 51（调用方数组切片仍为 0）；WASM 几何变换/光栅准备（约 63 ms）及连续移动视角下的浏览器端到端帧耗时与 GC 峰值尚未单独优化与测量。复现命令：`npx tsx tests/benchmarks/ply-view.ts 94cd64a 500000 9`。
+- 紧凑类型化缓冲分块与 SH 属性局部化访问对照 [Brush（Apache-2.0）](https://github.com/ArthurBrussee/brush)、[gsplat（Apache-2.0）](https://github.com/nerfstudio-project/gsplat) 与 [Spark（MIT）](https://github.com/sparkjsdev/spark/blob/main/src/PackedSplats.ts)；此处保持全部原有公开接口及 `f64` SH 求值精度不变。
+
 ## 2026-12-22 · 展开 PLY 行解码属性读取并预展开高阶 SH 偏移表
 
 - `GaussianPlyDecoder.decode` 过去在逐顶点循环内为 14 个必选属性执行小循环读取 `PlyProperty` 对象、对 `DataView.getFloat32` 返回值重复调用 `finiteF32`（包含多余 `Math.fround`）并通过 `values` 暂存表再逐通道拷贝，对高阶 `f_rest_*` 也逐标量嵌套查询通道/基函数属性并调用 `finiteF32`。现在在循环外预提取 14 个字节偏移并构建系数主序 `Int32Array` 扁平偏移表 `restOffsets`，热循环中直接以标量局部变量读取 `DataView.getFloat32`、按 RGB 三元组展开高阶 SH 读取、合并有限性判断并直接写入目标 `Float32Array`（`f64→f32` 在写入类型化数组时等价舍入并随后检查溢出），仅在触发非有限异常时回扫 `required`/`sh.rest` 保留原有字段名、出错顺序与 `scratchBytes` 语义。

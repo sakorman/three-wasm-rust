@@ -21,6 +21,7 @@ const EMPTY_F32 = new Float32Array(0);
 // The chunk is large enough to avoid per-row calls, but caps log-scale/rotation temporaries
 // at 65,536 splats instead of scaling with the input model.
 export const GAUSSIAN_PLY_COVARIANCE_CHUNK_SIZE = 1 << 16;
+const GAUSSIAN_PLY_SH_CHUNK_SIZE = 8192;
 const SH_C0 = 0.28209479177387814;
 
 type PlyScalarType = 'char' | 'int8' | 'uchar' | 'uint8' | 'short' | 'int16' | 'ushort' | 'uint16' | 'int' | 'int32' | 'uint' | 'uint32' | 'float' | 'float32' | 'double' | 'float64';
@@ -184,7 +185,7 @@ function finiteF32(value: number, label: string, index: number): number {
   return rounded;
 }
 
-function rethrowWithCovarianceOffset(error: unknown, offset: number): never {
+function rethrowWithSplatOffset(error: unknown, offset: number): never {
   // The WASM helper reports the local chunk index. Preserve the previous public
   // error location after splitting the input into bounded working sets.
   const message = error instanceof Error ? error.message : String(error);
@@ -208,17 +209,32 @@ function validateSource({ centers, covariances, opacities, colors, shDegree, shC
     || shCoefficients.length !== centers.length * (shDegree + 1) ** 2) {
     throw new Error('Gaussian source SH coefficients have inconsistent degree or length');
   }
-  for (let index = 0; index < opacities.length; index++) {
+  let index = 0;
+  for (const limit = opacities.length - 3; index < limit; index += 4) {
+    const o0 = opacities[index], o1 = opacities[index + 1], o2 = opacities[index + 2], o3 = opacities[index + 3];
+    if (!(o0 >= 0 && o0 <= 1) || !(o1 >= 0 && o1 <= 1) || !(o2 >= 0 && o2 <= 1) || !(o3 >= 0 && o3 <= 1)) break;
+  }
+  for (; index < opacities.length; index++) {
     if (!Number.isFinite(opacities[index]) || opacities[index] < 0 || opacities[index] > 1) {
       throw new Error(`Gaussian source opacity is invalid at index ${index}`);
     }
   }
-  for (let index = 0; index < colors.length; index++) {
+  index = 0;
+  for (const limit = colors.length - 3; index < limit; index += 4) {
+    const c0 = colors[index], c1 = colors[index + 1], c2 = colors[index + 2], c3 = colors[index + 3];
+    if (!(c0 >= 0 && c0 < Infinity) || !(c1 >= 0 && c1 < Infinity) || !(c2 >= 0 && c2 < Infinity) || !(c3 >= 0 && c3 < Infinity)) break;
+  }
+  for (; index < colors.length; index++) {
     if (!Number.isFinite(colors[index]) || colors[index] < 0) {
       throw new Error(`Gaussian source color is invalid at component ${index}`);
     }
   }
-  for (let index = 0; index < shCoefficients.length; index++) {
+  index = 0;
+  for (const limit = shCoefficients.length - 3; index < limit; index += 4) {
+    if (!Number.isFinite(shCoefficients[index]) || !Number.isFinite(shCoefficients[index + 1])
+      || !Number.isFinite(shCoefficients[index + 2]) || !Number.isFinite(shCoefficients[index + 3])) break;
+  }
+  for (; index < shCoefficients.length; index++) {
     if (!Number.isFinite(shCoefficients[index])) {
       throw new Error(`Gaussian source SH coefficient is invalid at component ${index}`);
     }
@@ -404,7 +420,7 @@ export class GaussianPlyDecoder {
           if (chunk.length !== covarianceChunkCount * 6) throw new Error('Gaussian covariance helper returned an invalid length');
           covariances.set(chunk, covarianceChunkStart * 6);
         } catch (error) {
-          rethrowWithCovarianceOffset(error, covarianceChunkStart);
+          rethrowWithSplatOffset(error, covarianceChunkStart);
         }
         covarianceChunkStart += covarianceChunkCount;
         covarianceChunkCount = 0;
@@ -484,6 +500,65 @@ function transformGaussianPlyGeometry(source: GaussianPlySource, worldToCamera: 
   return { centers, covariances };
 }
 
+function gatherRetainedShChunk(
+  source: GaussianPlySource,
+  ids: Uint32Array,
+  start: number,
+  chunkLength: number,
+  stride: number,
+  centers: Float32Array,
+  coefficients: Float32Array,
+  source64: Float64Array | null,
+): void {
+  const sourceCenters = source.centers, sourceSh = source.shCoefficients;
+  if (source64 && stride === 48) {
+    const dst64 = new Float64Array(coefficients.buffer, coefficients.byteOffset, coefficients.length >>> 1);
+    for (let index = 0; index < chunkLength; index++) {
+      const id = ids[start + index];
+      const dstCenter = index * 3, srcCenter = id * 3;
+      centers[dstCenter] = sourceCenters[srcCenter];
+      centers[dstCenter + 1] = sourceCenters[srcCenter + 1];
+      centers[dstCenter + 2] = sourceCenters[srcCenter + 2];
+      const dst = index * 24, src = id * 24;
+      dst64[dst] = source64[src]; dst64[dst + 1] = source64[src + 1]; dst64[dst + 2] = source64[src + 2]; dst64[dst + 3] = source64[src + 3];
+      dst64[dst + 4] = source64[src + 4]; dst64[dst + 5] = source64[src + 5]; dst64[dst + 6] = source64[src + 6]; dst64[dst + 7] = source64[src + 7];
+      dst64[dst + 8] = source64[src + 8]; dst64[dst + 9] = source64[src + 9]; dst64[dst + 10] = source64[src + 10]; dst64[dst + 11] = source64[src + 11];
+      dst64[dst + 12] = source64[src + 12]; dst64[dst + 13] = source64[src + 13]; dst64[dst + 14] = source64[src + 14]; dst64[dst + 15] = source64[src + 15];
+      dst64[dst + 16] = source64[src + 16]; dst64[dst + 17] = source64[src + 17]; dst64[dst + 18] = source64[src + 18]; dst64[dst + 19] = source64[src + 19];
+      dst64[dst + 20] = source64[src + 20]; dst64[dst + 21] = source64[src + 21]; dst64[dst + 22] = source64[src + 22]; dst64[dst + 23] = source64[src + 23];
+    }
+    return;
+  }
+  if (source64 && stride === 12) {
+    const dst64 = new Float64Array(coefficients.buffer, coefficients.byteOffset, coefficients.length >>> 1);
+    for (let index = 0; index < chunkLength; index++) {
+      const id = ids[start + index];
+      const dstCenter = index * 3, srcCenter = id * 3;
+      centers[dstCenter] = sourceCenters[srcCenter];
+      centers[dstCenter + 1] = sourceCenters[srcCenter + 1];
+      centers[dstCenter + 2] = sourceCenters[srcCenter + 2];
+      const dst = index * 6, src = id * 6;
+      dst64[dst] = source64[src]; dst64[dst + 1] = source64[src + 1]; dst64[dst + 2] = source64[src + 2];
+      dst64[dst + 3] = source64[src + 3]; dst64[dst + 4] = source64[src + 4]; dst64[dst + 5] = source64[src + 5];
+    }
+    return;
+  }
+  for (let index = 0; index < chunkLength; index++) {
+    const id = ids[start + index];
+    const dstCenter = index * 3, srcCenter = id * 3;
+    centers[dstCenter] = sourceCenters[srcCenter];
+    centers[dstCenter + 1] = sourceCenters[srcCenter + 1];
+    centers[dstCenter + 2] = sourceCenters[srcCenter + 2];
+    let dst = index * stride, src = id * stride;
+    const end = dst + stride;
+    for (; dst < end; dst += 3, src += 3) {
+      coefficients[dst] = sourceSh[src];
+      coefficients[dst + 1] = sourceSh[src + 1];
+      coefficients[dst + 2] = sourceSh[src + 2];
+    }
+  }
+}
+
 /**
  * Prepare one trained PLY view from copied Three.js model and camera state.
  *
@@ -528,22 +603,50 @@ export function prepareGaussianPlyForThreeCamera({
   );
   const prepared = takePreparedGaussianRaster(view, clipPlane !== undefined, tileSize);
   // Geometry culling precedes direction normalization: a culled center may coincide with the camera.
-  const count = prepared.originalIds.length, stride = 3 * (source.shDegree + 1) ** 2;
-  const centers = new Float32Array(count * 3), coefficients = new Float32Array(count * stride);
-  for (let index = 0; index < count; index++) {
-    const id = prepared.originalIds[index];
-    const dstCenter = index * 3, srcCenter = id * 3;
-    centers[dstCenter] = source.centers[srcCenter];
-    centers[dstCenter + 1] = source.centers[srcCenter + 1];
-    centers[dstCenter + 2] = source.centers[srcCenter + 2];
-    let dst = index * stride, src = id * stride;
-    const end = dst + stride;
-    for (; dst < end; dst += 3, src += 3) {
-      coefficients[dst] = source.shCoefficients[src];
-      coefficients[dst + 1] = source.shCoefficients[src + 1];
-      coefficients[dst + 2] = source.shCoefficients[src + 2];
+  const count = prepared.originalIds.length;
+  const ids = prepared.originalIds;
+  if (source.shDegree === 0) {
+    const colors = new Float32Array(count * 3);
+    const shCoefficients = source.shCoefficients;
+    for (let index = 0; index < count; index++) {
+      const src = ids[index] * 3, dst = index * 3;
+      const red = shCoefficients[src] * SH_C0 + 0.5;
+      const green = shCoefficients[src + 1] * SH_C0 + 0.5;
+      const blue = shCoefficients[src + 2] * SH_C0 + 0.5;
+      colors[dst] = red > 0 ? red : 0;
+      colors[dst + 1] = green > 0 ? green : 0;
+      colors[dst + 2] = blue > 0 ? blue : 0;
+      if (!Number.isFinite(colors[dst]) || !Number.isFinite(colors[dst + 1]) || !Number.isFinite(colors[dst + 2])) {
+        throw new Error('Gaussian SH color is outside the finite f32 range');
+      }
+    }
+    prepared.colors = colors;
+    return prepared;
+  }
+  const stride = 3 * (source.shDegree + 1) ** 2;
+  const chunkLimit = Math.min(count, GAUSSIAN_PLY_SH_CHUNK_SIZE);
+  const chunkCenters = new Float32Array(chunkLimit * 3);
+  const chunkCoefficients = new Float32Array(chunkLimit * stride);
+  const source64 = (stride & 1) === 0 && (source.shCoefficients.byteOffset & 7) === 0
+    ? new Float64Array(source.shCoefficients.buffer, source.shCoefficients.byteOffset, source.shCoefficients.length >>> 1)
+    : null;
+  if (count <= chunkLimit) {
+    gatherRetainedShChunk(source, ids, 0, count, stride, chunkCenters, chunkCoefficients, source64);
+    prepared.colors = gaussian_sh_colors(chunkCenters, chunkCoefficients, source.shDegree, modelCameraPosition);
+    return prepared;
+  }
+  const colors = new Float32Array(count * 3);
+  for (let start = 0; start < count; start += chunkLimit) {
+    const chunkLength = Math.min(chunkLimit, count - start);
+    const centers = chunkLength === chunkLimit ? chunkCenters : new Float32Array(chunkLength * 3);
+    const coefficients = chunkLength === chunkLimit ? chunkCoefficients : new Float32Array(chunkLength * stride);
+    gatherRetainedShChunk(source, ids, start, chunkLength, stride, centers, coefficients, source64);
+    try {
+      colors.set(gaussian_sh_colors(centers, coefficients, source.shDegree, modelCameraPosition), start * 3);
+    } catch (error) {
+      rethrowWithSplatOffset(error, start);
     }
   }
-  prepared.colors = gaussian_sh_colors(centers, coefficients, source.shDegree, modelCameraPosition);
+  prepared.colors = colors;
   return prepared;
 }
