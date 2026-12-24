@@ -1,0 +1,135 @@
+{
+  "baselineSha": "b8871a951e16ad37c74321284959717151b6106c",
+  "control": false,
+  "baselineHashes": {
+    "web/engine/gaussianTiles.ts": "52ffa47624d37ab26f3a9cb21828c0e701d7a08358e31d23ffa328871a3f4625",
+    "web/engine/gaussian.ts": "8cf8b908f52751b5def45b7a626bbdfb95f4dd8f956e4265e854e0e461f9ca46",
+    "web/engine/GaussianUploadBuffers.ts": "96400b780f2afc8261aea2925cc7f5a7e8dd6aed722cb0548a46004f0184927a"
+  },
+  "currentHashes": {
+    "web/engine/gaussianTiles.ts": "ae4b781fb93ef2450ded75079808a32e5fbc2319f195c3f6373efc5754bb02a6",
+    "web/engine/gaussian.ts": "427592c34b91a76072b05ca58756380674775402f82ae551a0be7ce0dae1cd64",
+    "web/engine/GaussianUploadBuffers.ts": "6db46a6d83e2e387d1d9037937a2411679f667a34853187f727f8ba4d18aad9e"
+  },
+  "node": "v20.20.2",
+  "platform": "darwin",
+  "arch": "arm64",
+  "cpu": "Apple M5",
+  "warmup": 3,
+  "rounds": 9,
+  "scope": "CPU upload packing (packGaussianRasterUpload) and buffer validation/cloning/Cholesky encoding (GaussianUploadBuffers.update with mock WebGL2 buffers, cholesky encoding, cpu tile storage). Excludes PLY decode, raster preparation and real GPU upload.",
+  "results": [
+    {
+      "tiled": false,
+      "count": 500000,
+      "retained": 342857,
+      "tileReferences": 0,
+      "packBefore": [
+        18.16866699999997,
+        17.31391700000006,
+        18.671790999999985,
+        16.961208000000056,
+        18.122334000000023,
+        16.87566700000002,
+        18.103707999999983,
+        16.984125000000063,
+        18.103875000000016
+      ],
+      "packAfter": [
+        7.9089590000000385,
+        7.9239579999999705,
+        7.961375000000089,
+        7.804791000000023,
+        7.54645800000003,
+        9.659125000000017,
+        7.534666000000016,
+        9.946958999999993,
+        7.435082999999963
+      ],
+      "packBaselineMedianMs": 18.103707999999983,
+      "packCurrentMedianMs": 7.9089590000000385,
+      "uploadBefore": [
+        7.971791000000053,
+        9.614416000000006,
+        9.086500000000001,
+        9.244083000000046,
+        8.547459000000003,
+        8.68649999999991,
+        8.717292000000043,
+        8.834916999999905,
+        8.67366699999991
+      ],
+      "uploadAfter": [
+        10.504999999999995,
+        11.443208000000027,
+        11.187249999999949,
+        9.154915999999957,
+        9.956541000000016,
+        9.851707999999917,
+        9.746624999999995,
+        11.402165999999966,
+        9.740499999999997
+      ],
+      "uploadBaselineMedianMs": 8.717292000000043,
+      "uploadCurrentMedianMs": 9.956541000000016,
+      "identicalOutput": true,
+      "unchangedInput": true
+    },
+    {
+      "tiled": true,
+      "count": 500000,
+      "retained": 342857,
+      "tileReferences": 1339179,
+      "packBefore": [
+        20.381624999999985,
+        19.206707999999935,
+        19.56291599999986,
+        19.25904199999991,
+        20.034374999999955,
+        19.335417000000007,
+        19.19379099999992,
+        19.38716700000009,
+        19.20504200000005
+      ],
+      "packAfter": [
+        9.6712500000001,
+        11.176291999999876,
+        10.018957999999884,
+        9.866083000000117,
+        9.753500000000031,
+        10.180749999999989,
+        9.887874999999894,
+        10.079833000000008,
+        9.713457999999946
+      ],
+      "packBaselineMedianMs": 19.335417000000007,
+      "packCurrentMedianMs": 9.887874999999894,
+      "uploadBefore": [
+        10.741584000000103,
+        11.984916999999996,
+        11.168750000000045,
+        11.868457999999919,
+        10.953792000000021,
+        11.864084000000048,
+        11.008625000000166,
+        11.662667000000056,
+        11.255083000000013
+      ],
+      "uploadAfter": [
+        12.440874999999778,
+        11.843499999999949,
+        12.93837499999995,
+        11.693917000000056,
+        13.131875000000036,
+        12.047207999999955,
+        12.58179199999995,
+        11.752874999999904,
+        12.59133399999996
+      ],
+      "uploadBaselineMedianMs": 11.255083000000013,
+      "uploadCurrentMedianMs": 12.440874999999778,
+      "identicalOutput": true,
+      "unchangedInput": true
+    }
+  ]
+}

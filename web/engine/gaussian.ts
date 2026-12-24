@@ -1,5 +1,5 @@
 import { gaussian_prepare_raster, type GaussianPreparedRaster } from '../../pkg/three_wasm_rust.js';
-import { copyGaussianRasterTiles, createUniqueIdChecker } from './gaussianTiles.ts';
+import { copyGaussianRasterTiles } from './gaussianTiles.ts';
 
 export interface GaussianRasterCamera {
   focalX: number;
@@ -117,17 +117,6 @@ export function takePreparedGaussianRaster(
   }
 }
 
-function checkFinite(value: number, label: string, index: number): void {
-  if (!Number.isFinite(value)) throw new Error(`Gaussian ${label} must be finite at index ${index}`);
-}
-
-function finiteF32(value: number, label: string, index: number): number {
-  checkFinite(value, label, index);
-  const rounded = Math.fround(value);
-  if (!Number.isFinite(rounded)) throw new Error(`Gaussian ${label} exceeds f32 range at index ${index}`);
-  return rounded;
-}
-
 /**
  * Prepare one camera view for a Gaussian raster pass without allocating GPU resources.
  *
@@ -170,66 +159,114 @@ export function prepareGaussianRaster(options: GaussianRasterPreparationOptions)
  * so later source edits cannot change an upload already queued for WebGL.
  */
 export function packGaussianRasterUpload(prepared: PreparedGaussianRaster): PackedGaussianRasterUpload {
-  const count = prepared.originalIds.length;
-  if (prepared.screenCenters.length !== count * 2 || prepared.screenCovariances.length !== count * 3
-    || prepared.opacities.length !== count || prepared.colors.length !== count * 3
-    || prepared.depths.length !== count || prepared.halfExtents.length !== count * 2) {
+  const {
+    originalIds,
+    screenCenters,
+    screenCovariances,
+    opacities,
+    colors,
+    depths,
+    halfExtents,
+    clipCoefficients,
+    tiles,
+  } = prepared;
+  const count = originalIds.length;
+  if (screenCenters.length !== count * 2 || screenCovariances.length !== count * 3
+    || opacities.length !== count || colors.length !== count * 3
+    || depths.length !== count || halfExtents.length !== count * 2) {
     throw new Error('Prepared Gaussian arrays have inconsistent lengths');
   }
-  const clipCoefficients = prepared.clipCoefficients;
   if (clipCoefficients && clipCoefficients.length !== count * 3) throw new Error('Prepared Gaussian clip coefficients have inconsistent length');
   const result = new Float32Array(count * GAUSSIAN_RASTER_UPLOAD_STRIDE);
-  const checkOriginalId = createUniqueIdChecker(prepared.originalIds, 'Prepared Gaussian original IDs must be unique');
+  let maxId = 0;
+  let useBitset = count > 0 && originalIds instanceof Uint32Array;
+  if (useBitset) {
+    for (let index = 0; index < count; index++) {
+      const id = originalIds[index];
+      if (id > maxId) {
+        maxId = id;
+        if (maxId > 1_048_576) {
+          useBitset = false;
+          break;
+        }
+      }
+    }
+  }
+  const seenBits = useBitset ? new Uint32Array((maxId >>> 5) + 1) : null;
+  const seenSet = !useBitset && count > 0 ? new Set<number>() : null;
+  const hasClip = clipCoefficients !== undefined;
   for (let index = 0; index < count; index++) {
-    checkOriginalId(index);
+    const id = originalIds[index];
+    if (seenBits) {
+      const word = id >>> 5;
+      const mask = 1 << (id & 31);
+      if ((seenBits[word] & mask) !== 0) throw new Error('Prepared Gaussian original IDs must be unique');
+      seenBits[word] |= mask;
+    } else if (seenSet) {
+      if (seenSet.has(id)) throw new Error('Prepared Gaussian original IDs must be unique');
+      seenSet.add(id);
+    }
     const centerOffset = index * 2, covarianceOffset = index * 3, record = index * GAUSSIAN_RASTER_UPLOAD_STRIDE;
-    const centerX = prepared.screenCenters[centerOffset], centerY = prepared.screenCenters[centerOffset + 1];
-    const halfWidth = prepared.halfExtents[centerOffset], halfHeight = prepared.halfExtents[centerOffset + 1];
-    const xx = prepared.screenCovariances[covarianceOffset], xy = prepared.screenCovariances[covarianceOffset + 1], yy = prepared.screenCovariances[covarianceOffset + 2];
-    const opacity = prepared.opacities[index], depth = prepared.depths[index];
-    checkFinite(centerX, 'screen center', index); checkFinite(centerY, 'screen center', index);
-    checkFinite(halfWidth, 'half extent', index); checkFinite(halfHeight, 'half extent', index);
-    checkFinite(opacity, 'opacity', index); checkFinite(depth, 'depth', index);
+    const centerX = screenCenters[centerOffset], centerY = screenCenters[centerOffset + 1];
+    const halfWidth = halfExtents[centerOffset], halfHeight = halfExtents[centerOffset + 1];
+    const xx = screenCovariances[covarianceOffset], xy = screenCovariances[covarianceOffset + 1], yy = screenCovariances[covarianceOffset + 2];
+    const opacity = opacities[index], depth = depths[index];
+    if (!Number.isFinite(centerX) || !Number.isFinite(centerY)) throw new Error(`Gaussian screen center must be finite at index ${index}`);
+    if (!Number.isFinite(halfWidth) || !Number.isFinite(halfHeight)) throw new Error(`Gaussian half extent must be finite at index ${index}`);
+    if (!Number.isFinite(opacity)) throw new Error(`Gaussian opacity must be finite at index ${index}`);
+    if (!Number.isFinite(depth)) throw new Error(`Gaussian depth must be finite at index ${index}`);
     if (halfWidth < 0 || halfHeight < 0 || opacity < 0 || opacity > 1) throw new Error(`Invalid prepared Gaussian extent or opacity at index ${index}`);
     const determinant = xx * yy - xy * xy;
     if (!Number.isFinite(determinant) || xx <= 0 || yy <= 0 || determinant <= 0) {
       throw new Error(`Prepared Gaussian covariance is not positive definite at index ${index}`);
     }
-    const conicXX = finiteF32(yy / determinant, 'conic', index);
-    const conicXY = finiteF32(-xy / determinant, 'conic', index);
-    const conicYY = finiteF32(xx / determinant, 'conic', index);
-    if (conicXX <= 0 || conicYY <= 0 || conicXX * conicYY - conicXY * conicXY <= 0) {
-      throw new Error(`Gaussian conic is not positive definite after f32 rounding at index ${index}`);
+    const rawConicXX = yy / determinant;
+    const rawConicXY = -xy / determinant;
+    const rawConicYY = xx / determinant;
+    if (!Number.isFinite(rawConicXX) || !Number.isFinite(rawConicXY) || !Number.isFinite(rawConicYY)) {
+      throw new Error(`Gaussian conic must be finite at index ${index}`);
     }
     result[record] = centerX;
     result[record + 1] = centerY;
     result[record + 2] = halfWidth;
     result[record + 3] = halfHeight;
-    result[record + 4] = conicXX;
-    result[record + 5] = conicXY;
-    result[record + 6] = conicYY;
+    result[record + 4] = rawConicXX;
+    result[record + 5] = rawConicXY;
+    result[record + 6] = rawConicYY;
+    const conicXX = result[record + 4], conicXY = result[record + 5], conicYY = result[record + 6];
+    if (!Number.isFinite(conicXX) || !Number.isFinite(conicXY) || !Number.isFinite(conicYY)) {
+      throw new Error(`Gaussian conic exceeds f32 range at index ${index}`);
+    }
+    if (conicXX <= 0 || conicYY <= 0 || conicXX * conicYY - conicXY * conicXY <= 0) {
+      throw new Error(`Gaussian conic is not positive definite after f32 rounding at index ${index}`);
+    }
     result[record + 7] = opacity;
-    if (clipCoefficients) {
-      const clipOffset = index * 3;
-      const clipX = clipCoefficients[clipOffset], clipY = clipCoefficients[clipOffset + 1], clipH = clipCoefficients[clipOffset + 2];
-      checkFinite(clipX, 'clip coefficient', index); checkFinite(clipY, 'clip coefficient', index); checkFinite(clipH, 'clip coefficient', index);
+    if (hasClip) {
+      const clipX = clipCoefficients[covarianceOffset], clipY = clipCoefficients[covarianceOffset + 1], clipH = clipCoefficients[covarianceOffset + 2];
+      if (!Number.isFinite(clipX) || !Number.isFinite(clipY) || !Number.isFinite(clipH)) {
+        throw new Error(`Gaussian clip coefficient must be finite at index ${index}`);
+      }
       result[record + 8] = clipX;
       result[record + 9] = clipY;
       result[record + 10] = clipH;
       result[record + 11] = 1;
     }
-    const colorOffset = index * 3;
-    const red = finiteF32(prepared.colors[colorOffset], 'color', index);
-    const green = finiteF32(prepared.colors[colorOffset + 1], 'color', index);
-    const blue = finiteF32(prepared.colors[colorOffset + 2], 'color', index);
+    const rawRed = colors[covarianceOffset], rawGreen = colors[covarianceOffset + 1], rawBlue = colors[covarianceOffset + 2];
+    if (!Number.isFinite(rawRed) || !Number.isFinite(rawGreen) || !Number.isFinite(rawBlue)) {
+      throw new Error(`Gaussian color must be finite at index ${index}`);
+    }
+    result[record + 12] = rawRed;
+    result[record + 13] = rawGreen;
+    result[record + 14] = rawBlue;
+    const red = result[record + 12], green = result[record + 13], blue = result[record + 14];
+    if (!Number.isFinite(red) || !Number.isFinite(green) || !Number.isFinite(blue)) {
+      throw new Error(`Gaussian color exceeds f32 range at index ${index}`);
+    }
     if (red < 0 || green < 0 || blue < 0) throw new Error(`Gaussian color must be non-negative at index ${index}`);
-    result[record + 12] = red;
-    result[record + 13] = green;
-    result[record + 14] = blue;
   }
   return {
     splatData: result,
-    originalIds: prepared.originalIds.slice(),
-    ...(prepared.tiles && { tiles: copyGaussianRasterTiles(prepared.tiles, count) }),
+    originalIds: originalIds.slice(),
+    ...(tiles && { tiles: copyGaussianRasterTiles(tiles, count) }),
   };
 }

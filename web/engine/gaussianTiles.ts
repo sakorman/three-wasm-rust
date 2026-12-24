@@ -42,30 +42,34 @@ export function createUniqueIdChecker(ids: Uint32Array, errorMessage: string): (
 
 /** Copy checked tile references without changing their stored compositing order. */
 export function copyGaussianRasterTiles(tiles: GaussianRasterTiles, recordCount: number): GaussianRasterTiles {
-  if (!Number.isSafeInteger(tiles.tileSize) || tiles.tileSize <= 0
-    || !Number.isSafeInteger(tiles.columns) || tiles.columns <= 0
-    || !Number.isSafeInteger(tiles.rows) || tiles.rows <= 0) {
+  const { tileSize, columns, rows, packed } = tiles;
+  if (!Number.isSafeInteger(tileSize) || tileSize <= 0
+    || !Number.isSafeInteger(columns) || columns <= 0
+    || !Number.isSafeInteger(rows) || rows <= 0) {
     throw new Error('Gaussian tile metadata must use positive safe integers');
   }
-  const tileCount = tiles.columns * tiles.rows;
-  if (!Number.isSafeInteger(tileCount) || tiles.packed.length < tileCount + 1 || tiles.packed[0] !== 0) {
+  const tileCount = columns * rows;
+  if (!Number.isSafeInteger(tileCount) || packed.length < tileCount + 1 || packed[0] !== 0) {
     throw new Error('Gaussian tile offsets are malformed');
   }
   const referenceStart = tileCount + 1;
-  const referenceCount = tiles.packed.length - referenceStart;
-  if (tiles.packed[tileCount] !== referenceCount) throw new Error('Gaussian tile offsets must end at the reference count');
+  const referenceCount = packed.length - referenceStart;
+  if (packed[tileCount] !== referenceCount) throw new Error('Gaussian tile offsets must end at the reference count');
   for (let tile = 0; tile < tileCount; tile++) {
-    if (tiles.packed[tile] > tiles.packed[tile + 1]) throw new Error('Gaussian tile offsets must be monotonic');
+    if (packed[tile] > packed[tile + 1]) throw new Error('Gaussian tile offsets must be monotonic');
   }
   if (referenceCount > 0) {
     const seen = new Uint32Array(recordCount);
+    const isUint32 = packed instanceof Uint32Array;
     let marker = 1;
     for (let tile = 0; tile < tileCount; tile++) {
-      const begin = tiles.packed[tile], end = tiles.packed[tile + 1];
+      const begin = packed[tile], end = packed[tile + 1];
       if (begin === end) continue;
       for (let reference = begin; reference < end; reference++) {
-        const id = tiles.packed[referenceStart + reference];
-        if ((id >>> 0) !== id || id >= recordCount) throw new Error('Gaussian tile reference is out of range');
+        const id = packed[referenceStart + reference];
+        if (id >= recordCount || (!isUint32 && (id >>> 0) !== id)) {
+          throw new Error('Gaussian tile reference is out of range');
+        }
         if (seen[id] === marker) throw new Error(`duplicate Gaussian tile reference at tile ${tile}`);
         seen[id] = marker;
       }
@@ -76,5 +80,5 @@ export function copyGaussianRasterTiles(tiles: GaussianRasterTiles, recordCount:
       }
     }
   }
-  return { tileSize: tiles.tileSize, columns: tiles.columns, rows: tiles.rows, packed: tiles.packed.slice() };
+  return { tileSize, columns, rows, packed: packed.slice() };
 }

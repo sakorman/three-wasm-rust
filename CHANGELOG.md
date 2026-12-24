@@ -2,6 +2,16 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-24 · 内联高斯上传打包校验并精简瓦片引用范围检查
+
+- `packGaussianRasterUpload` 过去在逐高斯循环中按记录调用闭包 `checkOriginalId(index)`、4–7 次 `checkFinite(...)` 与 6 次 `finiteF32(...)`（重复 `Math.fround` 调用），且在每次迭代多次解引用 `prepared` 属性；`copyGaussianRasterTiles` 在内层百万级瓦片引用循环中也重复索引 `tiles.packed` 并对 `Uint32Array` 逐项执行 `(id >>> 0) !== id`。现在在 `web/engine/gaussian.ts` 中预先解构输入数组并将 `originalIds` 密集位图/回退集合判重内联到循环（保持与 `screenCenters` 等标量校验一致的逐项异常优先级），内联标量有限性检查并以 `Float32Array` 写入舍入后的就地溢出校验替代 `checkFinite`/`finiteF32` 调用（逆协方差维持原有 `yy / det`、`xx / det` 除法舍入顺序）；`web/engine/gaussianTiles.ts` 中的 `copyGaussianRasterTiles` 缓存 `packed` 引用并在 `packed instanceof Uint32Array` 时省略逐项无符号整数转型检查。
+- Apple M5、Node 20.20.2、三轮预热与九轮 AB/BA 交替采样（对比基线 `b8871a9`，[50 万项原始对照](docs/benchmarks/2026-12-24-upload-pack.json)，合成 PLY 准备视图，含模拟 WebGL 缓冲 `cholesky` 编码与 `cpu` 瓦片存储，不含 PLY 解码、光栅准备与真实 GPU 上传）：
+  - 10 万项（保留 68,572 项）`packGaussianRasterUpload` 整幅 / 32px 瓦片（267,813 条引用）中位数由 3.85→1.60 ms（-58.4%） / 3.70→1.93 ms（-47.8%）；同实现控制组 `pack` 为 3.53→3.99 / 3.91→3.88 ms。
+  - 50 万项（保留 342,857 项）`packGaussianRasterUpload` 整幅 / 32px 瓦片（1,339,179 条引用）中位数由 18.10→7.91 ms（-56.3%） / 19.34→9.89 ms（-48.9%）；同实现 50 万项控制组 `pack` 为 18.17→17.53 / 19.53→19.34 ms。全部对照组 `identicalOutput: true`、`unchangedInput: true`（输出 SHA-256 逐字节一致）。
+  - 同脚本紧随其后的 `GaussianUploadBuffers.update` 未改变实现，50 万项对照组为 8.72→9.96 / 11.26→12.44 ms（50 万项同实现控制组为 9.15→10.10 / 11.53→13.28 ms，10 万项优化对照为 1.83→1.77 / 2.31→2.27 ms），属同条件基准尾部运行波动范围。
+- 146 项 Node 测试（含新增各标量字段异常下标及非 `Uint32Array` 瓦片小数/负引用回归）、14 项 Chromium 高斯打包/逆协方差/准备/上传/瓦片校验与 PLY 渲染浏览器测试、TypeScript strict、WASM 发行构建与 Vite 生产构建通过。已知限制：打包仍需按完整可见集分配 `15×f32` `splatData` 并额外执行一次瓦片复制（随后上传阶段再克隆一次，尚未合并静态或无拷贝路径），且真实浏览器端到端帧耗时与 GC 峰值尚未单独测量。复现命令：`npx tsx tests/benchmarks/gaussian-upload-pack.ts b8871a9 500000 9`。
+- 紧凑类型化缓冲直接写入与浏览端上传预处理开销控制对照 [Spark 的 PackedSplats（MIT）](https://github.com/sparkjsdev/spark/blob/main/src/PackedSplats.ts) 与 [WebSplatter（arXiv:2602.03207，2026）](https://arxiv.org/abs/2602.03207)；此处未改变 `15×f32` 打包格式、异常处理语义或所有权拷贝隔离。
+
 ## 2026-12-23 · 分块收集 PLY 保留高阶 SH 属性并跳过 0 阶 WASM 往返
 
 - `prepareGaussianPlyForThreeCamera` 过去在 `shDegree === 0` 时仍分配并收集全部保留高斯的 `centers` 与 `shCoefficients` 再跨越 WASM 边界调用 `gaussian_sh_colors`；在 `shDegree >= 1` 时也整批分配最多 65.8 MB（50 万项 SH3 保留 342,857 项）的临时 `coefficients` 数组并在 JS 中按 3 浮点数步进拷贝，随后一次性复制到 WASM 内存；`validateSource` 对至多 2,400 万个 `shCoefficients` 分量也以单元素循环调用 `Number.isFinite`。现在：

@@ -191,3 +191,29 @@ test('Gaussian packing handles large sparse original IDs and preserves error ord
     /screen center must be finite at index 0/,
   );
 });
+
+test('Gaussian packing validates scalar fields and non-Uint32 tile references', () => {
+  const valid = {
+    originalIds: new Uint32Array([1, 2]),
+    screenCenters: new Float32Array([0, 0, 1, 1]),
+    screenCovariances: new Float32Array([1, 0, 1, 1, 0, 1]),
+    opacities: new Float32Array([0.5, 0.5]),
+    colors: new Float32Array([1, 1, 1, 0.5, 0.5, 0.5]),
+    depths: new Float32Array([2, 3]),
+    halfExtents: new Float32Array([1, 1, 1, 1]),
+    clipCoefficients: new Float32Array([0, 0, 1, 0, 0, 1]),
+  };
+  assert.throws(() => packGaussianRasterUpload({ ...valid, halfExtents: new Float32Array([1, 1, 1, Infinity]) }), /half extent.*index 1/);
+  assert.throws(() => packGaussianRasterUpload({ ...valid, opacities: new Float32Array([0.5, NaN]) }), /opacity.*index 1/);
+  assert.throws(() => packGaussianRasterUpload({ ...valid, depths: new Float32Array([2, Infinity]) }), /depth.*index 1/);
+  assert.throws(() => packGaussianRasterUpload({ ...valid, clipCoefficients: new Float32Array([0, 0, 1, 0, NaN, 1]) }), /clip coefficient.*index 1/);
+  assert.throws(() => packGaussianRasterUpload({ ...valid, colors: new Float32Array([1, 1, 1, 0.5, Infinity, 0.5]) }), /color.*index 1/);
+  assert.throws(
+    () => packGaussianRasterUpload({ ...valid, tiles: { tileSize: 16, columns: 1, rows: 1, packed: [0, 1, 0.5] as unknown as Uint32Array } }),
+    /reference is out of range/,
+  );
+  assert.throws(
+    () => packGaussianRasterUpload({ ...valid, tiles: { tileSize: 16, columns: 1, rows: 1, packed: [0, 1, -1] as unknown as Uint32Array } }),
+    /reference is out of range/,
+  );
+});
