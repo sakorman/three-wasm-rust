@@ -34,14 +34,15 @@ fn valid_screen_covariance(covariance: &[f32; 3]) -> bool {
     covariance.iter().all(|value| value.is_finite()) && xx > 0. && yy > 0. && xx * yy - xy * xy > 0.
 }
 
-fn valid_camera_covariance(covariance: &[f32; 6]) -> bool {
+fn valid_camera_covariance_finite(covariance: &[f32; 6]) -> bool {
     let [xx, xy, xz, yy, yz, zz] = covariance.map(f64::from);
-    let determinant =
-        xx * (yy * zz - yz * yz) - xy * (xy * zz - yz * xz) + xz * (xy * yz - yy * xz);
-    covariance.iter().all(|value| value.is_finite())
-        && xx > 0.
+    xx > 0.
         && xx * yy - xy * xy > 0.
-        && determinant > 0.
+        && (xx * (yy * zz - yz * yz) - xy * (xy * zz - yz * xz) + xz * (xy * yz - yy * xz)) > 0.
+}
+
+fn valid_camera_covariance(covariance: &[f32; 6]) -> bool {
+    covariance.iter().all(|value| value.is_finite()) && valid_camera_covariance_finite(covariance)
 }
 
 fn finite_f32(value: f64, message: &str) -> Result<f32, String> {
@@ -353,14 +354,17 @@ pub fn gaussian_sh_colors(
             .iter()
             .zip(splat_coefficients.as_chunks::<3>().0)
         {
-            if !triple[0].is_finite() || !triple[1].is_finite() || !triple[2].is_finite() {
+            rgb[0] += f64::from(triple[0]) * basis_value;
+            rgb[1] += f64::from(triple[1]) * basis_value;
+            rgb[2] += f64::from(triple[2]) * basis_value;
+        }
+        if !rgb[0].is_finite() || !rgb[1].is_finite() || !rgb[2].is_finite() {
+            if splat_coefficients.iter().any(|value| !value.is_finite()) {
                 return Err(format!(
                     "Gaussian SH coefficient is non-finite at splat {index}"
                 ));
             }
-            rgb[0] += f64::from(triple[0]) * basis_value;
-            rgb[1] += f64::from(triple[1]) * basis_value;
-            rgb[2] += f64::from(triple[2]) * basis_value;
+            return Err("Gaussian SH color is outside the finite f32 range".into());
         }
         for color in rgb {
             result.push(finite_f32(
@@ -514,17 +518,27 @@ fn transform_one_splat_camera_space(
             + translation[2],
     ];
     let [xx, xy, xz, yy, yz, zz] = covariance.map(f64::from);
-    let covariance = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];
+    let m = [
+        [
+            linear[0][0] * xx + linear[0][1] * xy + linear[0][2] * xz,
+            linear[0][0] * xy + linear[0][1] * yy + linear[0][2] * yz,
+            linear[0][0] * xz + linear[0][1] * yz + linear[0][2] * zz,
+        ],
+        [
+            linear[1][0] * xx + linear[1][1] * xy + linear[1][2] * xz,
+            linear[1][0] * xy + linear[1][1] * yy + linear[1][2] * yz,
+            linear[1][0] * xz + linear[1][1] * yz + linear[1][2] * zz,
+        ],
+        [
+            linear[2][0] * xx + linear[2][1] * xy + linear[2][2] * xz,
+            linear[2][0] * xy + linear[2][1] * yy + linear[2][2] * yz,
+            linear[2][0] * xz + linear[2][1] * yz + linear[2][2] * zz,
+        ],
+    ];
     let transformed_covariance = |row: usize, column: usize| {
-        (0..3)
-            .map(|left| {
-                (0..3)
-                    .map(|right| {
-                        linear[row][left] * covariance[left][right] * linear[column][right]
-                    })
-                    .sum::<f64>()
-            })
-            .sum::<f64>()
+        m[row][0] * linear[column][0]
+            + m[row][1] * linear[column][1]
+            + m[row][2] * linear[column][2]
     };
     let output = [
         finite_f32(
@@ -564,7 +578,9 @@ fn transform_one_splat_camera_space(
             "transformed Gaussian covariance exceeds f32 range",
         )?,
     ];
-    if !valid_camera_covariance(&output[3..].try_into().unwrap()) {
+    if !valid_camera_covariance_finite(&[
+        output[3], output[4], output[5], output[6], output[7], output[8],
+    ]) {
         return Err(format!(
             "transformed Gaussian covariance is not positive definite in f32 at splat {index}"
         ));
@@ -1278,12 +1294,11 @@ fn bin_tile_indices(
 ) -> Result<(usize, usize, Vec<u32>), String> {
     let (columns, rows) = tile_dimensions(width, height, tile_size)?;
     let tile_count = columns * rows;
-    // First and last tile of each rectangle in row-major order, with an exclusive end.
-    // Empty ranges represent candidates outside the viewport or with zero area.
-    let mut ranges = vec![0..0; count];
+    // Compact per-item tile bounds `[x0, y0, row_width, row_height]`; empty when `row_width == 0`.
+    let mut bounds = vec![[0_u32; 4]; count];
     let mut counts = vec![0_usize; tile_count];
     let mut reference_count = 0_usize;
-    for (item, range) in ranges.iter_mut().enumerate() {
+    for (item, bound) in bounds.iter_mut().enumerate() {
         let id = id_at(item);
         let offset = id as usize * 2;
         let Some((x0, x1)) = tile_axis_range(
@@ -1305,19 +1320,25 @@ fn bin_tile_indices(
             continue;
         };
         let row_width = x1 - x0 + 1;
-        let references = row_width * (y1 - y0 + 1);
+        let row_height = y1 - y0 + 1;
+        let references = row_width * row_height;
         reference_count = reference_count
             .checked_add(references)
             .filter(|&count| count <= MAX_TILE_REFERENCES)
             .ok_or("at most 4000000 Gaussian tile references are supported")?;
-        *range = y0 * columns + x0..y1 * columns + x1 + 1;
-        for start in range.clone().step_by(columns) {
-            for count in &mut counts[start..start + row_width] {
+        *bound = [x0 as u32, y0 as u32, row_width as u32, row_height as u32];
+        let mut row_start = y0 * columns + x0;
+        for _ in 0..row_height {
+            for count in &mut counts[row_start..row_start + row_width] {
                 *count += 1;
             }
+            row_start += columns;
         }
     }
     let mut result = vec![0_u32; tile_count + 1 + reference_count];
+    if reference_count == 0 {
+        return Ok((columns, rows, result));
+    }
     let (offsets, entries) = result.split_at_mut(tile_count + 1);
     let mut cursors = counts;
     let mut start = 0;
@@ -1328,18 +1349,19 @@ fn bin_tile_indices(
         start += count;
     }
     offsets[tile_count] = reference_count as u32;
-    for (item, range) in ranges.into_iter().enumerate() {
-        if range.is_empty() {
+    for (item, [x0, y0, row_width, row_height]) in bounds.into_iter().enumerate() {
+        if row_width == 0 {
             continue;
         }
         let id = id_at(item);
-        // Whole rows contribute multiples of columns to the linear span.
-        let row_width = (range.len() - 1) % columns + 1;
-        for start in range.step_by(columns) {
-            for cursor in &mut cursors[start..start + row_width] {
+        let row_width = row_width as usize;
+        let mut row_start = y0 as usize * columns + x0 as usize;
+        for _ in 0..row_height {
+            for cursor in &mut cursors[row_start..row_start + row_width] {
                 entries[*cursor] = id;
                 *cursor += 1;
             }
+            row_start += columns;
         }
     }
     Ok((columns, rows, result))
@@ -1919,7 +1941,7 @@ fn prepare_supported_raster<'a>(
     let mut cand_filtered_covs = Vec::with_capacity(supported_count * 3);
     let mut cand_filtered_opacities = Vec::with_capacity(supported_count);
     let mut cand_half_extents = Vec::with_capacity(supported_count * 2);
-    let mut order = Vec::new();
+    let mut order = Vec::with_capacity(supported_count);
     for (local, (screen_cov, &orig_id)) in cand_screen_covs
         .as_chunks::<3>()
         .0
@@ -1952,16 +1974,11 @@ fn prepare_supported_raster<'a>(
         }
     }
 
-    let mut sort_scratch = DepthSortScratch::default();
-    if stable_descending_depth_order_in_place(&cand_depths, &mut order, &mut sort_scratch) {
-        order = sort_scratch.ids;
-    }
-
-    let clip_coefficients = if has_clip_plane {
+    let cand_clips = if has_clip_plane {
         let (normal, offset) = validate_clip_plane(clip_normal, clip_offset)?;
         let filtered_chunks = cand_filtered_covs.as_chunks::<3>().0;
         let mut clips = Vec::with_capacity(order.len() * 3);
-        for (out_index, &local_id) in order.iter().enumerate() {
+        for (vis_index, &local_id) in order.iter().enumerate() {
             let local = local_id as usize;
             let orig = supported[local] as usize;
             let coeffs = clip_coefficients_from_screen_covariance(
@@ -1972,7 +1989,7 @@ fn prepare_supported_raster<'a>(
                 fy,
                 &normal,
                 offset,
-                out_index,
+                vis_index,
             )?;
             clips.extend_from_slice(&coeffs);
         }
@@ -1981,7 +1998,25 @@ fn prepare_supported_raster<'a>(
         None
     };
 
+    let mut sort_scratch = DepthSortScratch::default();
     let out_count = order.len();
+    let sorted_positions = if cand_clips.is_some() {
+        let mut indexed: Vec<u32> = (0..out_count as u32).collect();
+        let mut order_depths = Vec::with_capacity(out_count);
+        for &local_id in &order {
+            order_depths.push(cand_depths[local_id as usize]);
+        }
+        if stable_descending_depth_order_in_place(&order_depths, &mut indexed, &mut sort_scratch) {
+            sort_scratch.ids
+        } else {
+            indexed
+        }
+    } else if stable_descending_depth_order_in_place(&cand_depths, &mut order, &mut sort_scratch) {
+        sort_scratch.ids
+    } else {
+        std::mem::take(&mut order)
+    };
+
     let mut original_ids = Vec::with_capacity(out_count);
     let mut screen_centers = Vec::with_capacity(out_count * 2);
     let mut screen_covariances = Vec::with_capacity(out_count * 3);
@@ -1989,9 +2024,17 @@ fn prepare_supported_raster<'a>(
     let mut out_colors = Vec::with_capacity(out_count * 3);
     let mut out_depths = Vec::with_capacity(out_count);
     let mut out_half_extents = Vec::with_capacity(out_count * 2);
+    let mut clip_coefficients = cand_clips
+        .as_ref()
+        .map(|_| Vec::with_capacity(out_count * 3));
 
-    for &local_id in &order {
-        let local = local_id as usize;
+    for pos in sorted_positions {
+        let pos = pos as usize;
+        let local = if cand_clips.is_some() {
+            order[pos] as usize
+        } else {
+            pos
+        };
         let orig = supported[local];
         original_ids.push(orig);
         let c2 = local * 2;
@@ -2007,6 +2050,10 @@ fn prepare_supported_raster<'a>(
         }
         out_depths.push(cand_depths[local]);
         out_half_extents.extend_from_slice(&cand_half_extents[c2..c2 + 2]);
+        if let (Some(src), Some(dst)) = (&cand_clips, &mut clip_coefficients) {
+            let vc3 = pos * 3;
+            dst.extend_from_slice(&src[vc3..vc3 + 3]);
+        }
     }
 
     let (tile_columns, tile_rows, tiles_packed) = if tile_size != 0. {
@@ -2194,11 +2241,13 @@ pub fn gaussian_prepare_ply_raster(
     if !valid_depth_clip_range(near, far) {
         return Err("expected finite near > 0 and far >= near for Gaussian depth clipping".into());
     }
-    for (index, (center, covariance)) in centers
+    let mut max_supported = 0usize;
+    for (index, ((center, covariance), &opacity)) in centers
         .as_chunks::<3>()
         .0
         .iter()
         .zip(covariances.as_chunks::<6>().0)
+        .zip(opacities)
         .enumerate()
     {
         if !center.iter().all(|value| value.is_finite()) || !valid_camera_covariance(covariance) {
@@ -2206,12 +2255,13 @@ pub fn gaussian_prepare_ply_raster(
                 "invalid Gaussian center or covariance at splat {index}"
             ));
         }
+        max_supported += usize::from(opacity >= cutoff);
     }
     let near_f64 = f64::from(near);
     let far_f64 = f64::from(far);
-    let mut supported = Vec::new();
-    let mut supported_centers = Vec::new();
-    let mut supported_covs = Vec::new();
+    let mut supported = Vec::with_capacity(max_supported);
+    let mut supported_centers = Vec::with_capacity(max_supported);
+    let mut supported_covs = Vec::with_capacity(max_supported);
     for (index, ((center, covariance), &opacity)) in centers
         .as_chunks::<3>()
         .0
@@ -3715,5 +3765,87 @@ mod tests {
             let end = offset_count + sorted[tile_index + 1] as usize;
             assert_eq!(&sorted[start..end], reference(&tile_depths, tile));
         }
+    }
+
+    #[test]
+    fn sh_colors_reports_nonfinite_coefficients_even_at_zero_basis_and_overflow() {
+        // View direction along +Z sets degree-1/2/3 x- and y-dependent basis components to 0;
+        // IEEE-754 0.0 * inf = NaN still triggers post-loop diagnosis without branch-per-basis.
+        let centers = [0.0, 0.0, 1.0, 0.0, 0.0, 2.0];
+        let mut coeffs = vec![0.0_f32; 2 * 48];
+        coeffs[48 + 3] = f32::INFINITY;
+        let err = gaussian_sh_colors(&centers, &coeffs, 3, &[0.0, 0.0, 0.0]).unwrap_err();
+        assert_eq!(err, "Gaussian SH coefficient is non-finite at splat 1");
+
+        coeffs[48 + 3] = f32::NAN;
+        let err_nan = gaussian_sh_colors(&centers, &coeffs, 3, &[0.0, 0.0, 0.0]).unwrap_err();
+        assert_eq!(err_nan, "Gaussian SH coefficient is non-finite at splat 1");
+
+        coeffs.fill(0.0);
+        coeffs[0] = f32::MAX;
+        coeffs[6] = -f32::MAX;
+        coeffs[18] = f32::MAX;
+        let err_overflow = gaussian_sh_colors(&centers, &coeffs, 3, &[0.0, 0.0, 5.0]).unwrap_err();
+        assert_eq!(
+            err_overflow,
+            "Gaussian SH color is outside the finite f32 range"
+        );
+    }
+
+    #[test]
+    fn tile_bins_with_zero_references_returns_zero_offsets_only() {
+        let centers = [-10.0, -10.0, 100.0, 100.0];
+        let half_extents = [1.0, 1.0, 0.0, 0.0];
+        let packed = gaussian_tile_bins(&centers, &half_extents, &[0, 1], 64., 64., 32.).unwrap();
+        assert_eq!(packed, vec![0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn prepared_raster_clip_order_matches_stage_pipeline_with_depth_ties() {
+        let centers = [0.2, -0.1, 3.0, -0.3, 0.4, 3.0, 0.0, 0.0, 4.5];
+        let covs = [
+            0.02, 0.002, 0.0, 0.03, 0.001, 0.025, 0.015, -0.001, 0.002, 0.02, 0.0, 0.03, 0.01, 0.0,
+            0.0, 0.01, 0.0, 0.01,
+        ];
+        let opacities = [0.7, 0.85, 0.6];
+        let colors = [0.2, 0.4, 0.6, 0.8, 0.3, 0.1, 0.5, 0.5, 0.9];
+        let prepared = gaussian_prepare_raster(
+            &centers,
+            &covs,
+            &opacities,
+            &colors,
+            0.01,
+            200.,
+            200.,
+            100.,
+            100.,
+            0.1,
+            20.,
+            200.,
+            200.,
+            0.3,
+            true,
+            &[0.15, -0.25, 1.0],
+            -3.2,
+            64.,
+        )
+        .unwrap();
+        // Splat 2 (depth 4.5) precedes depth-tied splats 0 then 1 (both depth 3.0).
+        assert_eq!(prepared.original_ids, vec![2, 0, 1]);
+        let expected_clips = gaussian_filtered_halfspace_clip_coefficients(
+            &centers,
+            &covs,
+            200.,
+            200.,
+            &[0.15, -0.25, 1.0],
+            -3.2,
+            0.3,
+        )
+        .unwrap();
+        let reordered_clips: Vec<f32> = [2usize, 0, 1]
+            .into_iter()
+            .flat_map(|id| expected_clips[id * 3..id * 3 + 3].iter().copied())
+            .collect();
+        assert_eq!(prepared.clip_coefficients.unwrap(), reordered_clips);
     }
 }

@@ -2,6 +2,21 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-25 · 精简 Rust/WASM 高斯 SH、相机协方差变换、瓦片分箱与裁剪准备热路径
+
+- `src/gaussian.rs` 多处热循环存在可消除分支、重复乘法与间接排序开销：
+  - `gaussian_sh_colors`（1–3 阶）原在 16 基函数内层逐三元组检查 `is_finite()`；现移至累加之后仅对非有限 `rgb` 回扫 `splat_coefficients` 定位 `"Gaussian SH coefficient is non-finite at splat {index}"`（利用 IEEE-754 非有限传播保证 `NaN`/`Inf` 在零基项下也不漏报），同时保留原有 `finite_f32` 溢出报错。
+  - `transform_one_splat_camera_space` 原对每个高斯以 3×3 嵌套乘法展开 `R * covariance * Rᵀ`（54 次浮点乘），且输出协方差再调用含多余 `is_finite()` 检查的 `valid_camera_covariance`；现提取中间矩阵 `M = linear * covariance`（降为 27 次浮点乘），复用短路式行列式辅助函数 `valid_camera_covariance_finite` 验证 f32 正定性。
+  - `bin_tile_indices` 将每项的 `Range<usize>` + 末项 `% columns` 整数取余替换为紧凑 `[x0, y0, row_width, row_height]`（`[u32; 4]`）边界并在 `reference_count == 0` 时直接返回全零偏移表。
+  - `prepare_supported_raster` 预分配 `order` 容量；在开启 `has_clip_plane` 时改为排序前按连续候选顺序计算 `cand_clips` 并通过间接入参索引排序后单趟归并写入 `clip_coefficients`，减少排序后跨 `cov_at` / `filtered_chunks` 的随机访存；`gaussian_prepare_ply_raster` 复用首遍验证循环统计 `opacity >= cutoff` 上界预分配 `supported` / `supported_centers` / `supported_covs`，消除向量倍增重分配。
+- Apple M5、Node 20.20.2、五轮预热与十五轮 AB/BA 交替采样（独立 WASM 实例对比基线 `2345c27`，[WASM 准备热路径对照](docs/benchmarks/2026-12-25-wasm-prepare-sh.json)，`identicalOutput: true`；同实现 `2345c27` 控制组 6 项中位数偏差为 `-0.25%` 至 `+1.39%`）：
+  - `gaussian_sh_colors`（3 阶）：10 万项 `5.144→4.464 ms`（-13.21%，IQR `[4.97, 5.19]` 对 `[4.38, 4.54]`），34.3 万项 `17.425→15.280 ms`（-12.31%，IQR `[16.96, 17.65]` 对 `[15.01, 16.01]`）。
+  - `gaussian_transform_camera_space`（50 万项）：`15.973→15.135 ms`（-5.25%，IQR `[15.81, 16.35]` 对 `[15.05, 15.31]`）。
+  - `gaussian_tile_bins`（34.3 万保留项，512×320、32px 瓦片）：`6.813→6.466 ms`（-5.09%，IQR `[6.66, 6.88]` 对 `[6.38, 6.50]`）。
+  - `gaussian_prepare_raster`（50 万项、含裁剪与 32px 瓦片）：`55.132→51.946 ms`（-5.78%，IQR `[53.36, 56.91]` 对 `[49.98, 53.36]`）；`gaussian_prepare_ply_raster`（同条件含裁剪与瓦片）：`65.907→64.852 ms`（-1.60%，IQR `[64.90, 67.04]` 对 `[63.51, 65.81]`）。
+- 101 项 Rust 单元测试（含新增零基项非有限 SH 与溢出、零引用瓦片分箱及深度平局裁剪排序一致回归）、146 项 Node 集成测试、13 项 Chromium 高斯准备/布局/渲染器/上下文恢复/裁剪与瓦片浏览器测试、rustfmt、原生与 WASM Clippy、TypeScript strict 与 Vite 生产构建通过。已知限制：`prepare_supported_raster` 预计算 `cand_clips` 与索引深度表会增加约 6.8 MB 峰值临时缓冲（于返回前释放），`gaussian_prepare_ply_raster` 在未开启裁剪或高剔除率场景下收益仍受两遍输入校验主导；真实端到端连续镜头移动帧耗时尚未单独重测。
+- 紧凑分箱边界布局及浏览器端 3DGS CPU 准备开销对照 [Brush（Apache-2.0）](https://github.com/ArthurBrussee/brush)、[gsplat（Apache-2.0）](https://github.com/nerfstudio-project/gsplat) 与 [WebSplatter（arXiv:2602.03207，2026）](https://arxiv.org/abs/2602.03207)；此处未改变任何公开 API、`f64` 中间精度或异常错误类型。
+
 ## 2026-12-24 · 内联高斯上传打包校验并精简瓦片引用范围检查
 
 - `packGaussianRasterUpload` 过去在逐高斯循环中按记录调用闭包 `checkOriginalId(index)`、4–7 次 `checkFinite(...)` 与 6 次 `finiteF32(...)`（重复 `Math.fround` 调用），且在每次迭代多次解引用 `prepared` 属性；`copyGaussianRasterTiles` 在内层百万级瓦片引用循环中也重复索引 `tiles.packed` 并对 `Uint32Array` 逐项执行 `(id >>> 0) !== id`。现在在 `web/engine/gaussian.ts` 中预先解构输入数组并将 `originalIds` 密集位图/回退集合判重内联到循环（保持与 `screenCenters` 等标量校验一致的逐项异常优先级），内联标量有限性检查并以 `Float32Array` 写入舍入后的就地溢出校验替代 `checkFinite`/`finiteF32` 调用（逆协方差维持原有 `yy / det`、`xx / det` 除法舍入顺序）；`web/engine/gaussianTiles.ts` 中的 `copyGaussianRasterTiles` 缓存 `packed` 引用并在 `packed instanceof Uint32Array` 时省略逐项无符号整数转型检查。

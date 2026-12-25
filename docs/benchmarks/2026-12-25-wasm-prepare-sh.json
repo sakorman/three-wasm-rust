@@ -1,0 +1,99 @@
+{
+  "baselineCommit": "2345c2751c1bfdfb2e1f84401fc3ef55307adc3a",
+  "baselineWasmSha256": "c957c550a57ba40b8efebb9408bd2c914ccb1199cec3241d4e7acd43e51fd310",
+  "currentWasmSha256": "530fad64051982542465b32b39ebe4da3ab0700c8dd80aacc9eb2b2170d6187e",
+  "node": "v20.20.2",
+  "platform": "darwin",
+  "arch": "arm64",
+  "cpu": "Apple M5",
+  "warmup": 5,
+  "rounds": 15,
+  "mode": "treatment",
+  "identicalOutput": true,
+  "results": [
+    {
+      "name": "sh_colors_100k_deg3",
+      "baselineMedianMs": 5.144,
+      "currentMedianMs": 4.464,
+      "baselineIQR": [
+        4.97,
+        5.19
+      ],
+      "currentIQR": [
+        4.38,
+        4.54
+      ],
+      "deltaPct": -13.21
+    },
+    {
+      "name": "sh_colors_343k_deg3",
+      "baselineMedianMs": 17.425,
+      "currentMedianMs": 15.28,
+      "baselineIQR": [
+        16.96,
+        17.65
+      ],
+      "currentIQR": [
+        15.01,
+        16.01
+      ],
+      "deltaPct": -12.31
+    },
+    {
+      "name": "transform_cam_500k",
+      "baselineMedianMs": 15.973,
+      "currentMedianMs": 15.135,
+      "baselineIQR": [
+        15.81,
+        16.35
+      ],
+      "currentIQR": [
+        15.05,
+        15.31
+      ],
+      "deltaPct": -5.25
+    },
+    {
+      "name": "tile_bins_343k",
+      "baselineMedianMs": 6.813,
+      "currentMedianMs": 6.466,
+      "baselineIQR": [
+        6.66,
+        6.88
+      ],
+      "currentIQR": [
+        6.38,
+        6.5
+      ],
+      "deltaPct": -5.09
+    },
+    {
+      "name": "prepare_raster_500k_tiled_clip",
+      "baselineMedianMs": 55.132,
+      "currentMedianMs": 51.946,
+      "baselineIQR": [
+        53.36,
+        56.91
+      ],
+      "currentIQR": [
+        49.98,
+        53.36
+      ],
+      "deltaPct": -5.78
+    },
+    {
+      "name": "prepare_ply_raster_500k_tiled_clip",
+      "baselineMedianMs": 65.907,
+      "currentMedianMs": 64.852,
+      "baselineIQR": [
+        64.9,
+        67.04
+      ],
+      "currentIQR": [
+        63.51,
+        65.81
+      ],
+      "deltaPct": -1.6
+    }
+  ]
+}
