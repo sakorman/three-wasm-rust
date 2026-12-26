@@ -1,5 +1,5 @@
 import type { ContextLifecycle } from './ContextLifecycle.ts';
-import { GaussianRasterRenderer } from './GaussianRasterRenderer.ts';
+import { GaussianRasterRenderer, type GaussianRasterRendererOptions } from './GaussianRasterRenderer.ts';
 import { GaussianPlyDecoder, prepareGaussianPlyForThreeCamera } from './GaussianPly.ts';
 import { packGaussianRasterUpload } from './gaussian.ts';
 import type { GaussianPlySource, GaussianPlyThreeCameraOptions } from './GaussianPly.ts';
@@ -54,8 +54,8 @@ export class GaussianPlyRenderer {
   private key: number[] | undefined;
   private disposed = false;
 
-  constructor(readonly gl: WebGL2RenderingContext, readonly context: ContextLifecycle) {
-    this.raster = new GaussianRasterRenderer(gl, context);
+  constructor(readonly gl: WebGL2RenderingContext, readonly context: ContextLifecycle, options?: GaussianRasterRendererOptions) {
+    this.raster = new GaussianRasterRenderer(gl, context, options);
   }
 
   get ready(): boolean {
@@ -85,7 +85,7 @@ export class GaussianPlyRenderer {
     const key = viewKey(options);
     const previousKey = this.key;
     const viewUpdated = !previousKey || key.length !== previousKey.length
-      || key.some((value, index) => value !== previousKey[index]) || !this.raster.uploads.activeSplatBuffer;
+      || key.some((value, index) => value !== previousKey[index]) || !this.raster.hasUploadedView;
     if (viewUpdated) {
       const upload = packGaussianRasterUpload(prepareGaussianPlyForThreeCamera({ ...options, source: this.source }));
       // A failed upload retains its new recovery copy. Never reuse the old key after it.
@@ -93,7 +93,7 @@ export class GaussianPlyRenderer {
       this.raster.update(upload);
       this.key = key;
     }
-    const recordCount = this.raster.uploads.recordCount;
+    const recordCount = this.raster.recordCount;
     const submittedReferences = options.tileSize !== undefined ? this.raster.drawTiles(draw) : this.raster.draw(draw);
     return { viewUpdated, recordCount, submittedReferences };
   }

@@ -374,3 +374,33 @@ test('Gaussian upload buffers handle large sparse IDs, empty tile references and
 
   buffers.dispose(); lifecycle.dispose();
 });
+
+test('Gaussian upload buffers support deferred GPU storage with packed texel and tile copies', () => {
+  const fake = fakeContext(), lifecycle = new ContextLifecycle(fake.gl);
+  const buffers = new GaussianUploadBuffers(fake.gl, lifecycle, 'cholesky', 'cpu', false);
+  const data = upload();
+  buffers.update(data);
+  assert.equal(fake.stats().creates, 0);
+  assert.equal(buffers.snapshot(), undefined);
+  assert.equal(buffers.resourceStats().cpuBytes, 216);
+  assert.equal(buffers.resourceStats().gpuBytes, 0);
+
+  const texels = new Float32Array(3 * 16).fill(-1);
+  assert.equal(buffers.copySplatTexels(texels), 3);
+  assert.equal(texels[0], data.splatData[0]);
+  assert.equal(texels[15], 0);
+  assert.equal(texels[16], data.splatData[15]);
+  assert.equal(texels[31], 0);
+  const offsets = new Uint32Array(3), refs = new Uint32Array(3);
+  buffers.copyTiles(offsets, refs);
+  assert.deepEqual(Array.from(offsets), [0, 2, 3]);
+  assert.deepEqual(Array.from(refs), [0, 1, 2]);
+  assert.throws(() => buffers.copySplatTexels(new Float32Array(47)), /too small/);
+  assert.throws(() => buffers.copyTiles(new Uint32Array(2), refs), /too small/);
+
+  fake.lose();
+  fake.restore();
+  assert.equal(fake.stats().creates, 0);
+  buffers.dispose();
+  lifecycle.dispose();
+});

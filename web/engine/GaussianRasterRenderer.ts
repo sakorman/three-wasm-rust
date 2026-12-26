@@ -4,6 +4,13 @@ import type { PackedGaussianRasterUpload } from './gaussian.ts';
 import type { GaussianUploadBufferSnapshot, GaussianUploadResourceStats } from './GaussianUploadBuffers.ts';
 import type { ContextLifecycle } from './ContextLifecycle.ts';
 
+export type GaussianTileSubmission = 'cpu' | 'gpu-indirect';
+
+export interface GaussianRasterRendererOptions {
+  /** Select CPU contiguous-run splitting or GPU-indirect tile ID lookup (`RGBA32F` + `u32` IDs). Defaults to `'cpu'`. */
+  tileSubmission?: GaussianTileSubmission;
+}
+
 export interface GaussianRasterDrawOptions {
   width: number;
   height: number;
@@ -72,6 +79,45 @@ void main() {
   outputColor = vec4(vColor * alpha, alpha);
 }`;
 
+const indirectVertexSource = `#version 300 es
+precision highp float;
+precision highp int;
+layout(location=0) in uint aLocalId;
+uniform vec2 viewport;
+uniform highp sampler2D splatTex;
+uniform int splatsPerRow;
+uniform bool useTileId;
+flat out vec2 vCenter;
+flat out vec3 vFactor;
+flat out float vOpacity;
+flat out vec3 vClip;
+flat out float vClipEnabled;
+flat out vec3 vColor;
+const vec2 corners[6] = vec2[6](
+  vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0),
+  vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0)
+);
+void main() {
+  int id = useTileId ? int(aLocalId) : gl_InstanceID;
+  int row = id / splatsPerRow;
+  int col = (id - row * splatsPerRow) * 4;
+  vec4 r0 = texelFetch(splatTex, ivec2(col, row), 0);
+  vec4 r1 = texelFetch(splatTex, ivec2(col + 1, row), 0);
+  vec4 r2 = texelFetch(splatTex, ivec2(col + 2, row), 0);
+  vec4 r3 = texelFetch(splatTex, ivec2(col + 3, row), 0);
+  vec2 center = r0.xy;
+  vec2 extent = r0.zw;
+  vec2 halfPixel = center * 0.5 + extent * (corners[gl_VertexID] * 0.5);
+  vec2 normalized = clamp(halfPixel / viewport, vec2(0.0), vec2(0.5));
+  gl_Position = vec4(normalized * 4.0 - 1.0, 0.0, 1.0);
+  vCenter = center;
+  vFactor = r1.xyz;
+  vOpacity = r1.w;
+  vClip = r2.xyz;
+  vClipEnabled = r2.w;
+  vColor = r3.xyz;
+}`;
+
 interface ProgramState {
   program: WebGLProgram;
   vao: WebGLVertexArrayObject;
@@ -79,7 +125,11 @@ interface ProgramState {
   cutoff: WebGLUniformLocation;
   applyClip: WebGLUniformLocation;
   maxViewport: Int32Array;
+  maxTextureSize: number;
   indexedBlend: OES_draw_buffers_indexed | null;
+  splatTex?: WebGLUniformLocation;
+  splatsPerRow?: WebGLUniformLocation;
+  useTileId?: WebGLUniformLocation;
 }
 
 function assertDrawOptions({ width, height, cutoff }: GaussianRasterDrawOptions): void {
@@ -100,18 +150,36 @@ function assertDrawOptions({ width, height, cutoff }: GaussianRasterDrawOptions)
  */
 export class GaussianRasterRenderer {
   readonly uploads: GaussianUploadBuffers;
+  readonly tileSubmission: GaussianTileSubmission;
   private state: ProgramState | undefined;
   private attributesInitialized = false;
   private currentError: unknown;
   private disposed = false;
   private readonly unsubscribe: () => void;
+  private splatTexture: WebGLTexture | undefined;
+  private texWidth = 0;
+  private texHeight = 0;
+  private texSplatsPerRow = 0;
+  private texCapacitySplats = 0;
+  private texelStaging = new Float32Array(0);
+  private tileIdBuffer: WebGLBuffer | undefined;
+  private tileIdCapacityBytes = 0;
+  private tileOffsets: Uint32Array | undefined;
+  private tileReferencesStaging = new Uint32Array(0);
+  private indirectUploaded = false;
 
   constructor(
     readonly gl: WebGL2RenderingContext,
     readonly context: ContextLifecycle,
+    options: GaussianRasterRendererOptions = {},
   ) {
     if (context.gl !== gl) throw new Error('Gaussian raster renderer requires the lifecycle WebGL context');
-    this.uploads = new GaussianUploadBuffers(gl, context, 'cholesky', 'cpu');
+    const tileSubmission = options.tileSubmission ?? 'cpu';
+    if (tileSubmission !== 'cpu' && tileSubmission !== 'gpu-indirect') {
+      throw new Error('Unknown Gaussian tile submission mode');
+    }
+    this.tileSubmission = tileSubmission;
+    this.uploads = new GaussianUploadBuffers(gl, context, 'cholesky', 'cpu', tileSubmission === 'cpu');
     this.unsubscribe = context.subscribe(() => this.onContextStateChange());
     try {
       this.createState();
@@ -130,6 +198,16 @@ export class GaussianRasterRenderer {
     return this.context.ready && !this.error && this.state !== undefined;
   }
 
+  get recordCount(): number {
+    return this.uploads.recordCount;
+  }
+
+  get hasUploadedView(): boolean {
+    return this.tileSubmission === 'gpu-indirect'
+      ? this.context.ready && !this.error && this.indirectUploaded
+      : this.uploads.activeSplatBuffer !== undefined;
+  }
+
   /** Preflight a draw before preparing or replacing a view. Limits refresh on context restoration. */
   validateDrawOptions(options: GaussianRasterDrawOptions): void {
     if (this.disposed) throw new Error('Gaussian raster renderer is disposed');
@@ -145,12 +223,25 @@ export class GaussianRasterRenderer {
 
   update(upload: PackedGaussianRasterUpload): void {
     if (this.disposed) throw new Error('Gaussian raster renderer is disposed');
+    if (this.tileSubmission === 'gpu-indirect') {
+      this.uploads.update(upload);
+      if (this.context.ready) this.syncIndirectResources();
+      return;
+    }
     this.withUploadVao(() => this.uploads.update(upload));
   }
 
   /** Release the active Gaussian view while retaining the renderer program and VAO for reuse. */
   clear(): void {
     if (this.disposed) throw new Error('Gaussian raster renderer is disposed');
+    if (this.tileSubmission === 'gpu-indirect') {
+      this.uploads.clear();
+      this.releaseIndirectGpuHandles();
+      this.tileOffsets = undefined;
+      this.indirectUploaded = false;
+      this.currentError = undefined;
+      return;
+    }
     this.withUploadVao(() => this.uploads.clear());
   }
 
@@ -171,15 +262,34 @@ export class GaussianRasterRenderer {
     return this.uploads.snapshot();
   }
 
-  /** Resource snapshot for the copied upload data and reusable VBOs behind this renderer. */
+  /** Resource snapshot for the copied upload data and reusable GPU storage behind this renderer. */
   resourceStats(): GaussianUploadResourceStats {
-    return this.uploads.resourceStats();
+    const base = this.uploads.resourceStats();
+    if (this.tileSubmission !== 'gpu-indirect') return base;
+    const gpuReady = this.hasUploadedView;
+    const gpuSplatCapacityBytes = gpuReady && this.splatTexture ? this.texWidth * this.texHeight * 16 : 0;
+    const gpuTileCapacityBytes = gpuReady && this.tileIdBuffer ? this.tileIdCapacityBytes : 0;
+    return {
+      ...base,
+      gpuReady,
+      gpuSplatCapacityBytes,
+      gpuTileCapacityBytes,
+      gpuBytes: gpuSplatCapacityBytes + gpuTileCapacityBytes,
+    };
   }
 
   /** Returns the number of records submitted to WebGL. */
   draw(options: GaussianRasterDrawOptions): number {
     const count = this.uploads.recordCount;
     return this.withDraw(options, count, () => {
+      if (this.tileSubmission === 'gpu-indirect') {
+        const state = this.state!;
+        this.gl.uniform1i(state.useTileId!, 0);
+        this.gl.disableVertexAttribArray(0);
+        this.gl.vertexAttribI4ui(0, 0, 0, 0, 0);
+        this.gl.drawArraysInstanced(this.gl.TRIANGLES, 0, 6, count);
+        return count;
+      }
       this.bindAttributes(0);
       this.gl.drawArraysInstanced(this.gl.TRIANGLES, 0, 6, count);
       return count;
@@ -197,6 +307,45 @@ export class GaussianRasterRenderer {
     return this.withDraw(options, tiles.referenceCount, bounds => {
       const { left, bottom, right, top } = bounds;
       this.gl.enable(this.gl.SCISSOR_TEST);
+      if (this.tileSubmission === 'gpu-indirect') {
+        const state = this.state!;
+        const offsets = this.tileOffsets;
+        const tileIdBuffer = this.tileIdBuffer;
+        if (!offsets || !tileIdBuffer) throw new Error('Gaussian raster GPU tile storage is unavailable');
+        this.gl.uniform1i(state.useTileId!, 1);
+        this.gl.bindBuffer(this.gl.ARRAY_BUFFER, tileIdBuffer);
+        if (!this.attributesInitialized) {
+          this.gl.enableVertexAttribArray(0);
+          this.gl.vertexAttribDivisor(0, 1);
+          this.attributesInitialized = true;
+        } else {
+          this.gl.enableVertexAttribArray(0);
+        }
+        const { columns, rows, tileSize } = tiles;
+        const firstColumn = Math.max(0, Math.floor(left / tileSize));
+        const endColumn = Math.min(columns, Math.ceil(right / tileSize));
+        const firstRow = Math.max(0, Math.floor(bottom / tileSize));
+        const endRow = Math.min(rows, Math.ceil(top / tileSize));
+        let references = 0;
+        for (let row = firstRow; row < endRow; row++) {
+          const y = row * tileSize;
+          const tileBottom = Math.max(y, bottom);
+          const tileHeight = Math.min(y + tileSize, top) - tileBottom;
+          for (let column = firstColumn; column < endColumn; column++) {
+            const tile = row * columns + column;
+            const begin = offsets[tile], end = offsets[tile + 1];
+            if (begin === end) continue;
+            const x = column * tileSize;
+            const tileLeft = Math.max(x, left);
+            this.gl.scissor(tileLeft, tileBottom, Math.min(x + tileSize, right) - tileLeft, tileHeight);
+            this.gl.vertexAttribIPointer(0, 1, this.gl.UNSIGNED_INT, 4, begin * 4);
+            const count = end - begin;
+            this.gl.drawArraysInstanced(this.gl.TRIANGLES, 0, 6, count);
+            references += count;
+          }
+        }
+        return references;
+      }
       let references = 0;
       // The VAO and record buffer stay bound for this pass. Only the first record sets the offsets.
       let boundFirstId: number | undefined;
@@ -225,8 +374,11 @@ export class GaussianRasterRenderer {
     draw: (bounds: { left: number; bottom: number; right: number; top: number }) => number): number {
     this.validateDrawOptions(options);
     if (this.error) throw this.error;
-    const state = this.state, splatBuffer = this.uploads.activeSplatBuffer;
-    if (!state || !splatBuffer) throw new Error('Gaussian raster GPU resources are unavailable');
+    const state = this.state;
+    const splatBuffer = this.tileSubmission === 'cpu' ? this.uploads.activeSplatBuffer : undefined;
+    if (!state || !this.hasUploadedView || (this.tileSubmission === 'cpu' && !splatBuffer)) {
+      throw new Error('Gaussian raster GPU resources are unavailable');
+    }
     if (referenceCount === 0) return 0;
     const scissor = this.gl.isEnabled(this.gl.SCISSOR_TEST);
     const previousScissor = this.gl.getParameter(this.gl.SCISSOR_BOX) as Int32Array;
@@ -239,6 +391,13 @@ export class GaussianRasterRenderer {
     const previousProgram = this.gl.getParameter(this.gl.CURRENT_PROGRAM) as WebGLProgram | null;
     const previousVao = this.gl.getParameter(this.gl.VERTEX_ARRAY_BINDING) as WebGLVertexArrayObject | null;
     const previousArrayBuffer = this.gl.getParameter(this.gl.ARRAY_BUFFER_BINDING) as WebGLBuffer | null;
+    const previousActiveTexture = this.tileSubmission === 'gpu-indirect'
+      ? (this.gl.getParameter(this.gl.ACTIVE_TEXTURE) as number) : 0;
+    let previousTexture2d: WebGLTexture | null = null;
+    if (this.tileSubmission === 'gpu-indirect') {
+      this.gl.activeTexture(this.gl.TEXTURE0);
+      previousTexture2d = this.gl.getParameter(this.gl.TEXTURE_BINDING_2D) as WebGLTexture | null;
+    }
     const previousViewport = this.gl.getParameter(this.gl.VIEWPORT) as Int32Array;
     const depthTest = this.gl.isEnabled(this.gl.DEPTH_TEST);
     const depthWrite = this.gl.getParameter(this.gl.DEPTH_WRITEMASK) as boolean;
@@ -256,7 +415,13 @@ export class GaussianRasterRenderer {
     try {
       this.gl.useProgram(state.program);
       this.gl.bindVertexArray(state.vao);
-      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, splatBuffer);
+      if (this.tileSubmission === 'gpu-indirect') {
+        if (!this.splatTexture) throw new Error('Gaussian raster GPU texture is unavailable');
+        this.gl.bindTexture(this.gl.TEXTURE_2D, this.splatTexture);
+        this.gl.uniform1i(state.splatsPerRow!, this.texSplatsPerRow);
+      } else {
+        this.gl.bindBuffer(this.gl.ARRAY_BUFFER, splatBuffer!);
+      }
       // Records contain screen positions, not target depth. Compose in prepared order.
       this.gl.disable(this.gl.DEPTH_TEST);
       this.gl.depthMask(false);
@@ -283,6 +448,11 @@ export class GaussianRasterRenderer {
       this.gl.useProgram(previousProgram);
       this.gl.bindVertexArray(previousVao);
       this.gl.bindBuffer(this.gl.ARRAY_BUFFER, previousArrayBuffer);
+      if (this.tileSubmission === 'gpu-indirect') {
+        this.gl.activeTexture(this.gl.TEXTURE0);
+        this.gl.bindTexture(this.gl.TEXTURE_2D, previousTexture2d);
+        this.gl.activeTexture(previousActiveTexture);
+      }
       this.gl.viewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
       if (depthTest) this.gl.enable(this.gl.DEPTH_TEST);
       else this.gl.disable(this.gl.DEPTH_TEST);
@@ -336,14 +506,20 @@ export class GaussianRasterRenderer {
   private readonly onContextStateChange = (): void => {
     if (this.disposed || !this.context.ready) {
       this.releaseState();
+      this.clearIndirectGpuHandles();
       return;
     }
     try {
       this.createState();
-      this.currentError = undefined;
+      if (this.tileSubmission === 'gpu-indirect' && (this.uploads.recordCount > 0 || this.uploads.tileLayout() !== undefined)) {
+        this.syncIndirectResources();
+      } else {
+        this.currentError = undefined;
+      }
     } catch (error) {
       this.currentError = error;
       this.releaseState();
+      this.releaseIndirectGpuHandles();
     }
   };
 
@@ -352,6 +528,7 @@ export class GaussianRasterRenderer {
     this.context.assertReady();
     // GL silently clamps oversized viewports; shader coordinates must use the same dimensions.
     const maxViewport = this.gl.getParameter(this.gl.MAX_VIEWPORT_DIMS) as Int32Array;
+    const maxTextureSize = this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE) as number;
     const indexedBlend = this.gl.getExtension('OES_draw_buffers_indexed');
     const program = this.createProgram();
     const vao = this.gl.createVertexArray();
@@ -367,11 +544,34 @@ export class GaussianRasterRenderer {
       this.gl.deleteProgram(program);
       throw new Error('Gaussian raster shader uniform is unavailable');
     }
-    this.state = { program, vao, viewport, cutoff, applyClip, maxViewport, indexedBlend };
+    if (this.tileSubmission === 'gpu-indirect') {
+      const splatTex = this.gl.getUniformLocation(program, 'splatTex');
+      const splatsPerRow = this.gl.getUniformLocation(program, 'splatsPerRow');
+      const useTileId = this.gl.getUniformLocation(program, 'useTileId');
+      if (!splatTex || !splatsPerRow || !useTileId) {
+        this.gl.deleteVertexArray(vao);
+        this.gl.deleteProgram(program);
+        throw new Error('Gaussian raster indirect shader uniform is unavailable');
+      }
+      const previousProgram = this.gl.getParameter(this.gl.CURRENT_PROGRAM) as WebGLProgram | null;
+      try {
+        this.gl.useProgram(program);
+        this.gl.uniform1i(splatTex, 0);
+      } finally {
+        this.gl.useProgram(previousProgram);
+      }
+      this.state = {
+        program, vao, viewport, cutoff, applyClip, maxViewport, maxTextureSize, indexedBlend,
+        splatTex, splatsPerRow, useTileId,
+      };
+      return;
+    }
+    this.state = { program, vao, viewport, cutoff, applyClip, maxViewport, maxTextureSize, indexedBlend };
   }
 
   private createProgram(): WebGLProgram {
-    const vertex = this.compile(this.gl.VERTEX_SHADER, vertexSource);
+    const source = this.tileSubmission === 'gpu-indirect' ? indirectVertexSource : vertexSource;
+    const vertex = this.compile(this.gl.VERTEX_SHADER, source);
     let fragment: WebGLShader | undefined;
     let program: WebGLProgram | null = null;
     try {
@@ -407,6 +607,163 @@ export class GaussianRasterRenderer {
     return shader;
   }
 
+  private syncIndirectResources(): void {
+    this.context.assertReady();
+    const state = this.state;
+    if (!state) throw new Error('Gaussian raster GPU resources are unavailable');
+    const count = this.uploads.recordCount;
+    const tileLayout = this.uploads.tileLayout();
+    try {
+      if (count > 0) this.uploadSplatTexture(count, state.maxTextureSize);
+      this.uploadTileIds(tileLayout);
+      this.indirectUploaded = true;
+      this.currentError = undefined;
+    } catch (error) {
+      this.releaseIndirectGpuHandles();
+      this.indirectUploaded = false;
+      this.currentError = error;
+      throw error;
+    }
+  }
+
+  private uploadSplatTexture(count: number, maxTextureSize: number): void {
+    const maxSplatsPerRow = Math.min(1024, Math.floor(maxTextureSize / 4));
+    if (maxSplatsPerRow < 1) throw new Error('Gaussian indirect texture width exceeds device limit');
+    const requiredFloats = count * 16;
+    if (this.texelStaging.length < requiredFloats) this.texelStaging = new Float32Array(requiredFloats);
+    this.uploads.copySplatTexels(this.texelStaging);
+    const reuseTexture = this.splatTexture !== undefined && count <= this.texCapacitySplats;
+    const splatsPerRow = reuseTexture ? this.texSplatsPerRow : Math.min(count, maxSplatsPerRow);
+    const texWidth = splatsPerRow * 4;
+    const texHeight = reuseTexture ? this.texHeight : Math.ceil(count / splatsPerRow);
+    if (texWidth > maxTextureSize || texHeight > maxTextureSize) {
+      throw new Error('Gaussian indirect splat texture exceeds device MAX_TEXTURE_SIZE');
+    }
+    const previousActiveTexture = this.gl.getParameter(this.gl.ACTIVE_TEXTURE) as number;
+    this.gl.activeTexture(this.gl.TEXTURE0);
+    const previousTexture2d = this.gl.getParameter(this.gl.TEXTURE_BINDING_2D) as WebGLTexture | null;
+    const previousAlignment = this.gl.getParameter(this.gl.UNPACK_ALIGNMENT) as number;
+    const previousFlipY = this.gl.getParameter(this.gl.UNPACK_FLIP_Y_WEBGL) as boolean;
+    const previousPremul = this.gl.getParameter(this.gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL) as boolean;
+    const previousRowLength = this.gl.getParameter(this.gl.UNPACK_ROW_LENGTH) as number;
+    const previousSkipPixels = this.gl.getParameter(this.gl.UNPACK_SKIP_PIXELS) as number;
+    const previousSkipRows = this.gl.getParameter(this.gl.UNPACK_SKIP_ROWS) as number;
+    try {
+      if (!this.splatTexture) {
+        const texture = this.gl.createTexture();
+        if (!texture) throw new Error('Gaussian indirect splat texture allocation failed');
+        this.splatTexture = texture;
+      }
+      this.gl.bindTexture(this.gl.TEXTURE_2D, this.splatTexture);
+      if (!reuseTexture) {
+        this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MIN_FILTER, this.gl.NEAREST);
+        this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MAG_FILTER, this.gl.NEAREST);
+        this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_WRAP_S, this.gl.CLAMP_TO_EDGE);
+        this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_WRAP_T, this.gl.CLAMP_TO_EDGE);
+        this.gl.texImage2D(this.gl.TEXTURE_2D, 0, this.gl.RGBA32F, texWidth, texHeight, 0, this.gl.RGBA, this.gl.FLOAT, null);
+        if (this.gl.isContextLost()) throw new Error('Gaussian indirect splat texture allocation failed');
+        this.texWidth = texWidth;
+        this.texHeight = texHeight;
+        this.texSplatsPerRow = splatsPerRow;
+        this.texCapacitySplats = splatsPerRow * texHeight;
+      }
+      this.gl.pixelStorei(this.gl.UNPACK_ALIGNMENT, 4);
+      this.gl.pixelStorei(this.gl.UNPACK_FLIP_Y_WEBGL, 0);
+      this.gl.pixelStorei(this.gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+      this.gl.pixelStorei(this.gl.UNPACK_ROW_LENGTH, 0);
+      this.gl.pixelStorei(this.gl.UNPACK_SKIP_PIXELS, 0);
+      this.gl.pixelStorei(this.gl.UNPACK_SKIP_ROWS, 0);
+      const fullRows = Math.floor(count / splatsPerRow);
+      if (fullRows > 0) {
+        const fullFloats = fullRows * splatsPerRow * 16;
+        this.gl.texSubImage2D(
+          this.gl.TEXTURE_2D, 0, 0, 0, texWidth, fullRows,
+          this.gl.RGBA, this.gl.FLOAT, this.texelStaging.subarray(0, fullFloats),
+        );
+      }
+      const remainder = count - fullRows * splatsPerRow;
+      if (remainder > 0) {
+        this.gl.texSubImage2D(
+          this.gl.TEXTURE_2D, 0, 0, fullRows, remainder * 4, 1,
+          this.gl.RGBA, this.gl.FLOAT, this.texelStaging.subarray(fullRows * splatsPerRow * 16, requiredFloats),
+        );
+      }
+    } finally {
+      this.gl.pixelStorei(this.gl.UNPACK_ALIGNMENT, previousAlignment);
+      this.gl.pixelStorei(this.gl.UNPACK_FLIP_Y_WEBGL, previousFlipY ? 1 : 0);
+      this.gl.pixelStorei(this.gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, previousPremul ? 1 : 0);
+      this.gl.pixelStorei(this.gl.UNPACK_ROW_LENGTH, previousRowLength);
+      this.gl.pixelStorei(this.gl.UNPACK_SKIP_PIXELS, previousSkipPixels);
+      this.gl.pixelStorei(this.gl.UNPACK_SKIP_ROWS, previousSkipRows);
+      this.gl.bindTexture(this.gl.TEXTURE_2D, previousTexture2d);
+      this.gl.activeTexture(previousActiveTexture);
+    }
+  }
+
+  private uploadTileIds(tileLayout: ReturnType<GaussianUploadBuffers['tileLayout']>): void {
+    if (!tileLayout) {
+      if (!this.gl.isContextLost() && this.tileIdBuffer) this.gl.deleteBuffer(this.tileIdBuffer);
+      this.tileIdBuffer = undefined;
+      this.tileIdCapacityBytes = 0;
+      this.tileOffsets = undefined;
+      return;
+    }
+    const offsetLen = tileLayout.columns * tileLayout.rows + 1;
+    if (!this.tileOffsets || this.tileOffsets.length !== offsetLen) {
+      this.tileOffsets = new Uint32Array(offsetLen);
+    }
+    const refCount = tileLayout.referenceCount;
+    if (refCount === 0) {
+      this.uploads.copyTiles(this.tileOffsets, this.tileReferencesStaging.subarray(0, 0));
+      return;
+    }
+    if (this.tileReferencesStaging.length < refCount) this.tileReferencesStaging = new Uint32Array(refCount);
+    const refs = this.tileReferencesStaging.subarray(0, refCount);
+    this.uploads.copyTiles(this.tileOffsets, refs);
+    const previousArrayBuffer = this.gl.getParameter(this.gl.ARRAY_BUFFER_BINDING) as WebGLBuffer | null;
+    try {
+      if (!this.tileIdBuffer) {
+        const buffer = this.gl.createBuffer();
+        if (!buffer) throw new Error('Gaussian indirect tile buffer allocation failed');
+        this.tileIdBuffer = buffer;
+      }
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.tileIdBuffer);
+      let expectedCapacity = this.tileIdCapacityBytes;
+      if (refs.byteLength > this.tileIdCapacityBytes) {
+        this.gl.bufferData(this.gl.ARRAY_BUFFER, refs, this.gl.DYNAMIC_DRAW);
+        expectedCapacity = refs.byteLength;
+      } else {
+        this.gl.bufferSubData(this.gl.ARRAY_BUFFER, 0, refs);
+      }
+      const actualCapacity = this.gl.getBufferParameter(this.gl.ARRAY_BUFFER, this.gl.BUFFER_SIZE);
+      if (!Number.isSafeInteger(actualCapacity) || actualCapacity !== expectedCapacity) {
+        throw new Error('Gaussian indirect tile buffer storage allocation failed');
+      }
+      this.tileIdCapacityBytes = expectedCapacity;
+    } finally {
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER, previousArrayBuffer);
+    }
+  }
+
+  private clearIndirectGpuHandles(): void {
+    this.splatTexture = undefined;
+    this.tileIdBuffer = undefined;
+    this.texWidth = 0;
+    this.texHeight = 0;
+    this.texSplatsPerRow = 0;
+    this.texCapacitySplats = 0;
+    this.tileIdCapacityBytes = 0;
+    this.indirectUploaded = false;
+  }
+
+  private releaseIndirectGpuHandles(): void {
+    if (!this.gl.isContextLost()) {
+      if (this.splatTexture) this.gl.deleteTexture(this.splatTexture);
+      if (this.tileIdBuffer) this.gl.deleteBuffer(this.tileIdBuffer);
+    }
+    this.clearIndirectGpuHandles();
+  }
+
   private releaseState(): void {
     if (!this.state) return;
     if (!this.gl.isContextLost()) {
@@ -422,6 +779,10 @@ export class GaussianRasterRenderer {
     this.disposed = true;
     this.unsubscribe();
     this.releaseState();
+    this.releaseIndirectGpuHandles();
+    this.texelStaging = new Float32Array(0);
+    this.tileReferencesStaging = new Uint32Array(0);
+    this.tileOffsets = undefined;
     this.uploads.dispose();
     this.currentError = undefined;
   }

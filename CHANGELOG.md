@@ -2,6 +2,17 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-26 · 新增稀疏瓦片 ID 的 GPU 间接寻址提交路径并对照像素与调用开销
+
+- `GaussianRasterRenderer.drawTiles` 原 `'cpu'` 路径对每段连续局部 ID 调用 `forEachTileBatch`，在深度排序后空间分散的场景中每个非连续参考均触发一次 `bindAttributes`（7 次 `vertexAttribPointer`）与 `drawArraysInstanced`。现在为 `GaussianRasterRenderer` 与 `GaussianPlyRenderer` 增加可选配置 `tileSubmission?: 'cpu' | 'gpu-indirect'`（默认仍为 `'cpu'`，保持原有测试与零额外显存占用路径不变）：
+  - `GaussianUploadBuffers` 新增可选参数 `gpuStorage`（默认 `true`）及只读复制接口 `copySplatTexels` / `copyTiles`，在 `'gpu-indirect'` 模式下复用同一 CPU 验证、Cholesky 编码与上下文恢复副本而不分配冗余 `ARRAY_BUFFER` VBO。
+  - `'gpu-indirect'` 路径在 `GaussianRasterRenderer` 内将 Cholesky 编码后的 `15×f32` 记录填充为 `RGBA32F` 二维纹理（每高斯 4 纹素，按 `min(recordCount, min(1024, floor(MAX_TEXTURE_SIZE / 4)))` 对齐行宽并复用容量执行 `texSubImage2D`），仅把局部瓦片 ID 序列上传至独立 `ARRAY_BUFFER`；`drawTiles` 对每个与外部裁剪矩形相交的非空瓦片仅执行 1 次 `scissor`、1 次 `vertexAttribIPointer(UNSIGNED_INT)` 与 1 次 `drawArraysInstanced`，`draw` 通过 `vertexAttribI4ui(0, 0, 0, 0, 0)` 与 `gl_InstanceID` 从同一 `RGBA32F` 纹理读取记录；同步保存与恢复 `ACTIVE_TEXTURE`、`TEXTURE_BINDING_2D` 及 `UNPACK_*` 像素解包状态，并在上下文丢失/恢复、`clear()` 与 `dispose()` 时同步重建或清理纹理与缓冲。
+- Apple M5、Chromium 无头（`--enable-unsafe-swiftshader`）、512×320 视口、32px 瓦片（160 瓦片）、3 轮预热与 9 轮 AB/BA 交替采样（[CPU 与 GPU 间接路径对照](docs/benchmarks/2026-12-26-gpu-tile-indirect.json)，含 `drawTiles` 提交耗时 `submitMedianMs` 与 `1×1 readPixels` 同步屏障后总帧耗时 `syncMedianMs`，不含准备与打包）：
+  - 8,000 项（22,085 条瓦片引用）：`'cpu'` 提交中位数 `4.5 ms` / 同步 `240.8 ms`，`20,279` 次绘制、`141,932` 次属性绑定、上传 `480,000 B`；`'gpu-indirect'` 提交中位数 `0.4 ms`（`-91.1%`）/ 同步 `223.5 ms`（`-7.2%`），`137` 次绘制（`-99.3%`）、`137` 次属性绑定（`-99.9%`）、上传 `600,340 B`（`512,000 B` 纹理 + `88,340 B` 瓦片 ID，GPU 容量 `524,288 + 88,340 B`），RGBA 像素 SHA-256 一致、`glError: 0`。
+  - 30,000 项（82,826 条瓦片引用）：`'cpu'` 提交中位数 `18.7 ms` / 同步 `906.0 ms`，`76,223` 次绘制、`533,561` 次属性绑定、上传 `1,800,000 B`；`'gpu-indirect'` 提交中位数 `0.4 ms`（`-97.9%`）/ 同步 `832.1 ms`（`-8.2%`），`139` 次绘制（`-99.8%`）、`139` 次属性绑定（`-99.97%`）、上传 `2,251,304 B`（`1,920,000 B` 纹理 + `331,304 B` 瓦片 ID，GPU 容量 `1,966,080 + 331,304 B`），RGBA 像素 SHA-256 一致、`glError: 0`。
+- 147 项 Node 集成测试（含 `gpuStorage = false`、`copySplatTexels` 与 `copyTiles` 回归）、16 项 Chromium 浏览器测试（含新增 `gaussian-gpu-indirect.spec.ts` 覆盖 >1024 项多行 `RGBA32F` 布局、全屏/瓦片/外部 scissor 像素 0 差异、状态隔离、非瓦片切换清理、上下文丢失恢复与 `clear`/`dispose`）、TypeScript strict、WASM 发行构建与 Vite 生产构建通过。已知限制：SwiftShader 无头环境未暴露 `EXT_disjoint_timer_query_webgl2`，真机独立 GPU 耗时暂未验证；`'gpu-indirect'` 因 `RGBA32F` 每高斯 16 浮点对齐与片上瓦片 ID 缓冲使上传字节增加约 25%，且在软件光栅器下总帧耗时仍主要受片元着色主导。
+- WebGL2 纹理间接取址与局部 ID 实例化设计对照 [PlayCanvas Engine 的 GSplat 纹理缓冲设计（MIT）](https://github.com/playcanvas/engine) 与 [WebSplatter（arXiv:2602.03207，2026）](https://arxiv.org/abs/2602.03207)；此处使用纯核心 WebGL2 `RGBA32F` `texelFetch` 与 `u32` 实例属性，未修改默认 `'cpu'` 路径与既有着色数学。
+
 ## 2026-12-25 · 精简 Rust/WASM 高斯 SH、相机协方差变换、瓦片分箱与裁剪准备热路径
 
 - `src/gaussian.rs` 多处热循环存在可消除分支、重复乘法与间接排序开销：

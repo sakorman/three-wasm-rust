@@ -128,6 +128,8 @@ export class GaussianUploadBuffers {
     readonly conicEncoding: GaussianConicEncoding = 'quadratic',
     /** Keep only CPU tile data when draw submission does not read a GPU index buffer. */
     readonly tileStorage: GaussianTileStorage = 'gpu',
+    /** Set false when the consumer uploads packed records into its own GPU storage (e.g. texture indirection). */
+    readonly gpuStorage = true,
   ) {
     if (context.gl !== gl) throw new Error('Gaussian upload buffers require the lifecycle WebGL context');
     if (conicEncoding !== 'quadratic' && conicEncoding !== 'cholesky') throw new Error('Unknown Gaussian conic encoding');
@@ -153,7 +155,7 @@ export class GaussianUploadBuffers {
     if (this.disposed || this.context.state === 'disposed') throw new Error('Gaussian upload buffers are disposed');
     this.source = cloneUpload(upload, this.conicEncoding);
     this.currentError = undefined;
-    if (this.context.ready) {
+    if (this.gpuStorage && this.context.ready) {
       try {
         this.createOrUpdate();
       } catch (error) {
@@ -284,12 +286,52 @@ export class GaussianUploadBuffers {
     }
   }
 
+  /** Copy encoded 15-float records into 16-float RGBA32F texels without sharing CPU storage. */
+  copySplatTexels(target: Float32Array): number {
+    const count = this.recordCount;
+    if (target.length < count * 16) throw new Error('Gaussian texel target buffer is too small');
+    const splatData = this.source?.splatData;
+    if (!splatData || count === 0) return 0;
+    for (let index = 0, src = 0, dst = 0; index < count; index++, src += GAUSSIAN_RASTER_UPLOAD_STRIDE, dst += 16) {
+      target[dst] = splatData[src];
+      target[dst + 1] = splatData[src + 1];
+      target[dst + 2] = splatData[src + 2];
+      target[dst + 3] = splatData[src + 3];
+      target[dst + 4] = splatData[src + 4];
+      target[dst + 5] = splatData[src + 5];
+      target[dst + 6] = splatData[src + 6];
+      target[dst + 7] = splatData[src + 7];
+      target[dst + 8] = splatData[src + 8];
+      target[dst + 9] = splatData[src + 9];
+      target[dst + 10] = splatData[src + 10];
+      target[dst + 11] = splatData[src + 11];
+      target[dst + 12] = splatData[src + 12];
+      target[dst + 13] = splatData[src + 13];
+      target[dst + 14] = splatData[src + 14];
+      target[dst + 15] = 0;
+    }
+    return count;
+  }
+
+  /** Copy tile offsets and packed local IDs without sharing CPU storage. */
+  copyTiles(offsets: Uint32Array, references: Uint32Array): void {
+    const tiles = this.source?.tiles;
+    if (!tiles) throw new Error('Gaussian upload has no tile data');
+    const tileCount = tiles.columns * tiles.rows;
+    const referenceStart = tileCount + 1;
+    if (offsets.length < referenceStart || references.length < tiles.packed.length - referenceStart) {
+      throw new Error('Gaussian tile target buffers are too small');
+    }
+    offsets.set(tiles.packed.subarray(0, referenceStart));
+    references.set(tiles.packed.subarray(referenceStart));
+  }
+
   private readonly onContextStateChange = (): void => {
     if (this.disposed || !this.context.ready) {
       this.clearHandles();
       return;
     }
-    if (!this.source) return;
+    if (!this.gpuStorage || !this.source) return;
     try {
       this.createOrUpdate();
       this.currentError = undefined;

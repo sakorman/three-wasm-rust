@@ -27,7 +27,7 @@ export type { GaussianCameraSource, GaussianPlySource, GaussianPlyThreeCameraOpt
 export { GaussianUploadBuffers } from './GaussianUploadBuffers.ts';
 export type { GaussianConicEncoding, GaussianTileStorage, GaussianUploadBufferSnapshot, GaussianUploadResourceStats, GaussianUploadTileLayout } from './GaussianUploadBuffers.ts';
 export { GaussianRasterRenderer } from './GaussianRasterRenderer.ts';
-export type { GaussianRasterDrawOptions } from './GaussianRasterRenderer.ts';
+export type { GaussianRasterDrawOptions, GaussianRasterRendererOptions, GaussianTileSubmission } from './GaussianRasterRenderer.ts';
 export { GaussianPlyRenderer } from './GaussianPlyRenderer.ts';
 export type { GaussianPlyFrameStats, GaussianPlyRenderOptions, GaussianPlyResourceStats } from './GaussianPlyRenderer.ts';
 export { Engine } from './Engine.ts';

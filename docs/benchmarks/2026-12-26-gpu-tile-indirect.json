@@ -1,0 +1,128 @@
+{
+  "node": "v20.20.2",
+  "platform": "darwin",
+  "arch": "arm64",
+  "cpu": "Apple M5",
+  "browser": "Chromium headless (--enable-unsafe-swiftshader)",
+  "webglRenderer": "WebKit WebGL",
+  "viewport": {
+    "width": 512,
+    "height": 320,
+    "tileSize": 32
+  },
+  "warmup": 3,
+  "rounds": 9,
+  "scope": "Tiled Gaussian raster submission (submitMedianMs = drawTiles JS+GL submit; syncMedianMs = drawTiles + 1x1 readPixels drain barrier) on identical packed views; excludes prepare and pack. GPU timer unavailable when EXT_disjoint_timer_query_webgl2 is absent under SwiftShader.",
+  "results": [
+    {
+      "count": 8000,
+      "recordCount": 8000,
+      "tileCount": 160,
+      "submittedReferences": 22085,
+      "hasGpuTimer": false,
+      "identicalPixels": true,
+      "rgbaSha256": "3fcf41c988e809228b3823b2208bd6195e30ccfddc8f93bf8a0ae610a25b98ab",
+      "cpu": {
+        "submitMedianMs": 4.5,
+        "syncMedianMs": 240.8,
+        "samples": [
+          239.9,
+          241.7,
+          238.7,
+          241.4,
+          247.4,
+          238.7,
+          239.4,
+          240.8,
+          246.9
+        ],
+        "draws": 20279,
+        "attribCalls": 141932,
+        "bufferUploadBytes": 480000,
+        "texUploadBytes": 0,
+        "totalUploadBytes": 480000,
+        "gpuSplatCapacityBytes": 480000,
+        "gpuTileCapacityBytes": 0,
+        "glError": 0
+      },
+      "gpuIndirect": {
+        "submitMedianMs": 0.4,
+        "syncMedianMs": 223.5,
+        "samples": [
+          221.8,
+          222.7,
+          224,
+          223.5,
+          230,
+          223.6,
+          221.2,
+          223.1,
+          225.5
+        ],
+        "draws": 137,
+        "attribCalls": 137,
+        "bufferUploadBytes": 88340,
+        "texUploadBytes": 512000,
+        "totalUploadBytes": 600340,
+        "gpuSplatCapacityBytes": 524288,
+        "gpuTileCapacityBytes": 88340,
+        "glError": 0
+      }
+    },
+    {
+      "count": 30000,
+      "recordCount": 30000,
+      "tileCount": 160,
+      "submittedReferences": 82826,
+      "hasGpuTimer": false,
+      "identicalPixels": true,
+      "rgbaSha256": "e230868782931176c8389df263dc4628483976d0c066a3f0c9493d5328f6cf2b",
+      "cpu": {
+        "submitMedianMs": 18.7,
+        "syncMedianMs": 906,
+        "samples": [
+          906,
+          901.1,
+          900.7,
+          912.5,
+          901,
+          910.6,
+          902.5,
+          934.9,
+          915.5
+        ],
+        "draws": 76223,
+        "attribCalls": 533561,
+        "bufferUploadBytes": 1800000,
+        "texUploadBytes": 0,
+        "totalUploadBytes": 1800000,
+        "gpuSplatCapacityBytes": 1800000,
+        "gpuTileCapacityBytes": 0,
+        "glError": 0
+      },
+      "gpuIndirect": {
+        "submitMedianMs": 0.4,
+        "syncMedianMs": 832.1,
+        "samples": [
+          835.1,
+          827.4,
+          838.5,
+          830.3,
+          836.4,
+          828.9,
+          830.1,
+          836.7,
+          832.1
+        ],
+        "draws": 139,
+        "attribCalls": 139,
+        "bufferUploadBytes": 331304,
+        "texUploadBytes": 1920000,
+        "totalUploadBytes": 2251304,
+        "gpuSplatCapacityBytes": 1966080,
+        "gpuTileCapacityBytes": 331304,
+        "glError": 0
+      }
+    }
+  ]
+}
