@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { Ray, Vector3, Triangle } from 'three';
-import init, { ray_triangle_hits, ray_aabb_intervals } from '../pkg/three_wasm_rust.js';
+import init, { TriangleBvh, ray_triangle_hits, ray_aabb_intervals } from '../pkg/three_wasm_rust.js';
 
 await init({ module_or_path: await readFile(new URL('../pkg/three_wasm_rust_bg.wasm', import.meta.url)) });
 
@@ -121,5 +121,64 @@ test('triangle intersections retain analytic hits across coordinate and directio
         new Float32Array([0, 0, -(2 ** speed)]), positions, new Uint32Array([0, 1, 2]), 0, Infinity, true);
       assert.deepEqual(Array.from(actual), [2 ** (exponent - speed), 0.5, 0.25, 0.25]);
     }
+  }
+});
+
+test('TriangleBvh closest_hit, batch rays, and refit agree with linear ray_triangle_hits', () => {
+  const count = 256;
+  const positions = new Float32Array(count * 9), indices = new Uint32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    const x = Math.sin(i * 0.31) * 5, y = Math.cos(i * 0.17) * 5, z = Math.sin(i * 0.7) * 2;
+    positions.set([x - 0.9, y - 0.7, z, x + 0.8, y - 0.6, z + Math.sin(i) * 0.2, x, y + 0.9, z + Math.cos(i) * 0.3], i * 9);
+    indices.set(i % 2 ? [i * 3, i * 3 + 2, i * 3 + 1] : [i * 3, i * 3 + 1, i * 3 + 2], i * 3);
+  }
+  const bvh = new TriangleBvh(positions, indices);
+  assert.equal(bvh.triangle_count(), count);
+  assert.ok(bvh.node_count() >= count / 4);
+  try {
+    const rayDirs = [[0, 0, -1], [0.15, -0.1, -1], [-0.25, 0.2, -1], [1, 0, 0]];
+    const origins = new Float32Array(rayDirs.length * 3);
+    const directions = new Float32Array(rayDirs.length * 3);
+    for (let r = 0; r < rayDirs.length; r++) {
+      origins.set([(r - 1.5) * 0.8, (1 - r) * 0.6, 6], r * 3);
+      directions.set(rayDirs[r], r * 3);
+    }
+    for (const cull of [false, true]) {
+      const batch = bvh.ray_hits_batch(origins, directions, 0, Infinity, cull);
+      for (let r = 0; r < rayDirs.length; r++) {
+        const origin = origins.subarray(r * 3, r * 3 + 3);
+        const direction = directions.subarray(r * 3, r * 3 + 3);
+        const single = bvh.closest_hit(origin, direction, 0, Infinity, cull);
+        assert.deepEqual(Array.from(batch.subarray(r * 5, r * 5 + 5)), Array.from(single));
+
+        const linear = ray_triangle_hits(origin, direction, positions, indices, 0, Infinity, cull);
+        let expectedId = -1, expectedT = Infinity, expectedW: number[] = [0, 0, 0];
+        for (let t = 0; t < count; t++) {
+          const hitT = linear[t * 4];
+          if (hitT >= 0 && hitT < expectedT) {
+            expectedT = hitT; expectedId = t;
+            expectedW = [linear[t * 4 + 1], linear[t * 4 + 2], linear[t * 4 + 3]];
+          }
+        }
+        assert.deepEqual(Array.from(single), expectedId < 0 ? [-1, 0, 0, 0, 0] : [expectedId, expectedT, ...expectedW]);
+      }
+    }
+
+    assert.throws(() => bvh.update_positions(new Float32Array([NaN])), /finite/);
+    const shifted = positions.slice();
+    for (let i = 2; i < shifted.length; i += 3) shifted[i] += 10;
+    bvh.update_positions(shifted);
+    const shiftedHit = bvh.closest_hit(new Float32Array([0, 0, 20]), new Float32Array([0, 0, -1]), 0, Infinity, false);
+    const linearShifted = ray_triangle_hits(new Float32Array([0, 0, 20]), new Float32Array([0, 0, -1]), shifted, indices, 0, Infinity, false);
+    let expectedId = -1, expectedT = Infinity;
+    for (let t = 0; t < count; t++) {
+      if (linearShifted[t * 4] >= 0 && linearShifted[t * 4] < expectedT) {
+        expectedT = linearShifted[t * 4]; expectedId = t;
+      }
+    }
+    assert.equal(shiftedHit[0], expectedId);
+    assert.equal(shiftedHit[1], expectedT);
+  } finally {
+    bvh.free();
   }
 });

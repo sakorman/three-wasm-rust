@@ -1,0 +1,41 @@
+{
+  "baselineCommit": "8d0e931412988a2e718624175b75254382434739",
+  "baselineWasmSha256": "530fad64051982542465b32b39ebe4da3ab0700c8dd80aacc9eb2b2170d6187e",
+  "currentWasmSha256": "1157d97f6b81f7641cc15920df3f2a8de3f55033ccf18123942dcda1363f5f0a",
+  "node": "v20.20.2",
+  "platform": "darwin",
+  "arch": "arm64",
+  "cpu": "Apple M5",
+  "warmup": 3,
+  "rounds": 9,
+  "scope": "256 rays against indexed triangle terrain meshes (cull_back_faces = true); compares baseline 8d0e931 ray_triangle_hits linear scan against TriangleBvh closest_hit, ray_hits_batch, build, and update_positions refit.",
+  "results": [
+    {
+      "triangles": 9800,
+      "bvhNodes": 5627,
+      "rayCount": 256,
+      "hitCount": 179,
+      "identicalHits": true,
+      "baselineLinearMedianMs": 20.015,
+      "currentLinearMedianMs": 19.913,
+      "bvhSingleMedianMs": 0.161,
+      "bvhBatchMedianMs": 0.074,
+      "bvhBuildMedianMs": 3.105,
+      "bvhRefitMedianMs": 0.101
+    },
+    {
+      "triangles": 51200,
+      "bvhNodes": 30147,
+      "rayCount": 256,
+      "hitCount": 179,
+      "identicalHits": true,
+      "baselineLinearMedianMs": 104.92,
+      "currentLinearMedianMs": 103.448,
+      "bvhSingleMedianMs": 0.224,
+      "bvhBatchMedianMs": 0.106,
+      "bvhBuildMedianMs": 19.079,
+      "bvhRefitMedianMs": 0.533
+    }
+  ]
+}
+

@@ -52,7 +52,7 @@ for (const instanced of [false, true]) {
     await expect(page.locator('#status')).toHaveText('引擎已就绪');
     await page.getByRole('button', { name: '暂停动画' }).click();
     const result = await page.evaluate(async (instanced) => {
-      const { Engine, ray_triangle_hits, ray_aabb_intervals } = await import('../../web/engine/index.ts');
+      const { Engine, TriangleBvh, ray_triangle_hits, ray_aabb_intervals } = await import('../../web/engine/index.ts');
       const positions = new Float32Array([-0.7, -0.7, 0.25, 0.7, -0.7, 0.25, -0.7, 0.7, 0.25,
         -0.7, -0.7, -0.25, 0.7, -0.7, -0.25, -0.7, 0.7, -0.25]);
       const data: EngineScene = {
@@ -78,19 +78,27 @@ for (const instanced of [false, true]) {
         if (gl.getError()) throw new Error('WebGL error');
         return { triangle, pixel: Array.from(pixel) };
       };
+      const bvh = new TriangleBvh(positions, indices);
       try {
         engine.frame(0, camera, false);
         const resources = engine.resourceStats(), inside = pick(-0.3, -0.3), outside = pick(0.5, 0.5);
+        const bvhInside = Array.from(bvh.closest_hit(new Float32Array([-0.3, -0.3, 2]), direction, 0, Infinity, true));
+        const bvhOutside = Array.from(bvh.closest_hit(new Float32Array([0.5, 0.5, 2]), direction, 0, Infinity, true));
         const boxHit = ray_aabb_intervals(new Float32Array([0.5, 0.5, 2]), direction,
           new Float32Array([-0.7, -0.7, 0.25, 0.7, 0.7, 0.25]), 0, Infinity)[0] >= 0;
         for (let i = 0; i < 9; i += 3) positions[i] += 1.5;
+        bvh.update_positions(positions);
+        const bvhMoved = Array.from(bvh.closest_hit(new Float32Array([-0.3, -0.3, 2]), direction, 0, Infinity, true));
         engine.updateGeometry(0, positions.slice(0, 9)); engine.frame(0, camera, false);
-        return { inside, outside, boxHit, moved: pick(-0.3, -0.3), resources, after: engine.resourceStats() };
-      } finally { engine.dispose(); }
+        return { inside, outside, bvhInside, bvhOutside, bvhMoved, boxHit, moved: pick(-0.3, -0.3), resources, after: engine.resourceStats() };
+      } finally { bvh.free(); engine.dispose(); }
     }, instanced);
     expect(result.inside).toEqual({ triangle: 1, pixel: [255, 0, 0, 255] });
     expect(result.outside.triangle).toBe(-1);
     expect(result.outside.pixel[0]).toBeLessThan(60);
+    expect(result.bvhInside[0]).toBe(1);
+    expect(result.bvhOutside[0]).toBe(-1);
+    expect(result.bvhMoved[0]).toBe(0);
     expect(result.boxHit).toBe(true);
     expect(result.moved).toEqual({ triangle: 0, pixel: [0, 0, 255, 255] });
     expect(result.after).toEqual(result.resources);

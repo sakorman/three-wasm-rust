@@ -2,6 +2,18 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-28 · 新增索引三角形 SAH BVH 构建、动态 refit 与批量最近命中查询
+
+- `src/ray.rs` 新增并经 `web/engine/index.ts` 导出 `TriangleBvh`，在保持精确双精度水位线求交及原有 `ray_triangle_hits` 接口语义不变的前提下解决高面数三角网格线性拾取开销：
+  - `new TriangleBvh(positions, indices)` 校验有限 xyz 顶点坐标、越界索引与至多 `100,000` 个三角形，采用 8 桶 SAH（`BVH_LEAF_MAX = 4`、深树中位数回退）在局部空间构建扁平二进制包围盒树并将图元按叶节点连续重排；`node_count` / `triangle_count` 暴露只读树规模。
+  - `closest_hit` 与 `ray_hits_batch`（支持至多 `100,000` 条射线与全批预校验）利用 `bounds::ray_interval` 保守外扩边界按近子节点优先栈序遍历，并以严格 `>` 剪枝保留深度平局时的索引一致顺序，与 `ray_triangle_hits` 线性扫描逐项最近命中完全一致；`update_positions` 对拓扑不变的变形网格执行 O(N) 自底向上包围盒 refit，输入非法时事务性保持原状态不变。
+  - 因 `intersect_triangle` 被多处复用后触发了 `core::array::try_map` 栈溢出、`ray_triangle_hits` 内联回退，显式标记 `#[inline(always)]` 并展开 `[ray.project(a), ray.project(b), ray.project(c)]` 消除回归。
+- Apple M5、Node v20.20.2、`arm64`、3 轮预热与 9 轮采样（[射线 BVH 与线性扫描对照](docs/benchmarks/2026-12-28-ray-bvh.json)，对比基线 `8d0e931` `ray_triangle_hits`，256 条射线、`cull_back_faces = true`、`179` 次命中，`identicalHits: true`）：
+  - `9,800` 三角形（`5,627` 个节点）：基线线性中位数 `20.015 ms`、当前线性 `19.913 ms`、`closest_hit` 累计 `0.161 ms`（约 `124×`）、`ray_hits_batch` 批量 `0.074 ms`（约 `270×`）；BVH 构建 `3.105 ms`，`update_positions` refit `0.101 ms`。
+  - `51,200` 三角形（`30,147` 个节点）：基线线性中位数 `104.92 ms`、当前线性 `103.448 ms`、`closest_hit` 累计 `0.224 ms`（约 `468×`）、`ray_hits_batch` 批量 `0.106 ms`（约 `990×`）；BVH 构建 `19.079 ms`，`update_positions` refit `0.533 ms`。
+- Rust 103 项单元测试、rustfmt、原生与 WASM Clippy、Node 148 项集成测试（含 `TriangleBvh` 与线性扫描/平局/refit/越界校验差分）、11 项空间查询 Chromium 浏览器测试（含 `TriangleBvh` 命中、运动 refit 与 `.free()` 释放）、TypeScript strict、WASM 发行构建与 Vite 生产构建通过。已知限制：`TriangleBvh` 目前面向单对象局部坐标系及拓扑不变网格，`update_positions` 对大幅离散形变仅做包围盒 refit（需时由调用方重建），多实例场景坐标变换与对象 ID 映射待后续接入。
+- Binned SAH 构建与线性 refit 设计对照 Wald《[On fast Construction of SAH-based Bounding Volume Hierarchies](https://doi.org/10.1109/RT.2007.4342598)》（IEEE RT '07，2007）及 [svenstaro/bvh（MIT）](https://github.com/svenstaro/bvh)；未引入外部依赖，求交精度与既有公开接口不变。
+
 ## 2026-12-26 · 新增稀疏瓦片 ID 的 GPU 间接寻址提交路径并对照像素与调用开销
 
 - `GaussianRasterRenderer.drawTiles` 原 `'cpu'` 路径对每段连续局部 ID 调用 `forEachTileBatch`，在深度排序后空间分散的场景中每个非连续参考均触发一次 `bindAttributes`（7 次 `vertexAttribPointer`）与 `drawArraysInstanced`。现在为 `GaussianRasterRenderer` 与 `GaussianPlyRenderer` 增加可选配置 `tileSubmission?: 'cpu' | 'gpu-indirect'`（默认仍为 `'cpu'`，保持原有测试与零额外显存占用路径不变）：
