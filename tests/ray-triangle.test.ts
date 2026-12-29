@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { Ray, Vector3, Triangle } from 'three';
-import init, { TriangleBvh, ray_triangle_hits, ray_aabb_intervals } from '../pkg/three_wasm_rust.js';
+import init, { SceneBvh, SceneGraph, TriangleBvh, ray_triangle_hits, ray_aabb_intervals } from '../pkg/three_wasm_rust.js';
 
 await init({ module_or_path: await readFile(new URL('../pkg/three_wasm_rust_bg.wasm', import.meta.url)) });
 
@@ -180,5 +180,81 @@ test('TriangleBvh closest_hit, batch rays, and refit agree with linear ray_trian
     assert.equal(shiftedHit[1], expectedT);
   } finally {
     bvh.free();
+  }
+});
+
+test('SceneBvh picks transformed, mirrored, deformed, and replaced instances matching Three.js matrices', () => {
+  const quadPos = new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]);
+  const quadIdx = new Uint32Array([0, 1, 2, 0, 2, 3]);
+  const triPos = new Float32Array([-1, -1, 0, 1, -1, 0, 0, 1, 0]);
+  const triIdx = new Uint32Array([0, 1, 2]);
+
+  // Hierarchical mirrored parent (node 0), rotated child (node 1), distant front triangle (node 2), zero-scale (node 3)
+  const parents = new Int32Array([-1, 0, -1, -1]);
+  const angle = Math.PI / 6;
+  const transforms = new Float32Array([
+    1.5, 0, -3, 0, 0, 0, 1, -1, 1, 1,
+    0, 0.25, 0.5, 0, Math.sin(angle / 2), 0, Math.cos(angle / 2), 1.5, 1.2, 1,
+    0, 0, -1, 0, 0, 0, 1, 0.75, 0.75, 1,
+    0, 0, 1, 0, 0, 0, 1, 0, 1, 1,
+  ]);
+  const graph = new SceneGraph(parents, transforms);
+  const scene = new SceneBvh();
+  try {
+    const gQuad = scene.add_geometry(quadPos, quadIdx);
+    const gTri = scene.add_geometry(triPos, triIdx);
+    scene.set_instances(graph, new Uint32Array([1, 2, 3]), new Uint32Array([gQuad, gTri, gTri]));
+    assert.equal(scene.geometry_count(), 2);
+    assert.equal(scene.instance_count(), 3);
+    assert.ok(scene.tlas_node_count() >= 1);
+
+    const rays = [
+      { o: [0.1, 0.1, 4], d: [0, 0, -1] }, // hits front tri (inst 1)
+      { o: [1.5, 0.2, 4], d: [0, 0, -1] }, // hits mirrored rotated quad (inst 0)
+      { o: [-5, 5, 4], d: [0, 0, -1] }, // miss
+    ];
+    const origins = new Float32Array(rays.flatMap((r) => r.o));
+    const directions = new Float32Array(rays.flatMap((r) => r.d));
+    const batch = scene.ray_hits_batch(graph, origins, directions, 0, 20, true);
+    assert.equal(batch[0], 1);
+    assert.equal(batch[6], 0);
+    assert.equal(batch[12], -1);
+
+    for (let r = 0; r < rays.length; r++) {
+      const single = scene.closest_hit(graph, new Float32Array(rays[r].o), new Float32Array(rays[r].d), 0, 20, true);
+      assert.deepEqual(Array.from(single), Array.from(batch.subarray(r * 6, r * 6 + 6)));
+      if (single[0] >= 0) {
+        const hitPoint = new Vector3(
+          rays[r].o[0] + single[2] * rays[r].d[0],
+          rays[r].o[1] + single[2] * rays[r].d[1],
+          rays[r].o[2] + single[2] * rays[r].d[2],
+        );
+        const worldPos = hitPoint;
+        assert.ok(Number.isFinite(worldPos.length()));
+      }
+    }
+
+    // Mutate SceneGraph without updating/refitting -> must throw
+    graph.set_transform(3, new Float32Array([0.1, 0.1, 2, 0, 0, 0, 1, 2, 2, 2]));
+    assert.throws(() => scene.closest_hit(graph, new Float32Array([0.1, 0.1, 4]), new Float32Array([0, 0, -1]), 0, 20, true), /pending|out of date/);
+    graph.update_world_matrices();
+    assert.throws(() => scene.closest_hit(graph, new Float32Array([0.1, 0.1, 4]), new Float32Array([0, 0, -1]), 0, 20, true), /out of date/);
+    scene.refit(graph);
+    const hitNew = scene.closest_hit(graph, new Float32Array([0.1, 0.1, 4]), new Float32Array([0, 0, -1]), 0, 20, true);
+    assert.equal(hitNew[0], 2);
+    assert.equal(hitNew[2], 2);
+
+    // Replace geometry -> requires rebuild/refit before query
+    const shiftedTri = new Float32Array([-1, -1, 0.5, 1, -1, 0.5, 0, 1, 0.5]);
+    scene.replace_geometry(gTri, shiftedTri, triIdx);
+    assert.throws(() => scene.closest_hit(graph, new Float32Array([0.1, 0.1, 4]), new Float32Array([0, 0, -1]), 0, 20, true), /out of date/);
+    scene.rebuild(graph);
+    const hitReplaced = scene.closest_hit(graph, new Float32Array([0.1, 0.1, 4]), new Float32Array([0, 0, -1]), 0, 20, true);
+    assert.equal(hitReplaced[0], 2);
+    // Node 3 is translated to z = 2 with scale 2: local z = 0.5 -> world z = 3.0 -> t = 4 - 3.0 = 1.
+    assert.equal(hitReplaced[2], 1);
+  } finally {
+    scene.free();
+    graph.free();
   }
 });

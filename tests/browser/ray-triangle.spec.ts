@@ -84,13 +84,20 @@ for (const instanced of [false, true]) {
         const resources = engine.resourceStats(), inside = pick(-0.3, -0.3), outside = pick(0.5, 0.5);
         const bvhInside = Array.from(bvh.closest_hit(new Float32Array([-0.3, -0.3, 2]), direction, 0, Infinity, true));
         const bvhOutside = Array.from(bvh.closest_hit(new Float32Array([0.5, 0.5, 2]), direction, 0, Infinity, true));
+        const scenePickInside = engine.pick(new Float32Array([-0.3, -0.3, 2]), direction, 0, Infinity, true);
+        const scenePickOutside = engine.pick(new Float32Array([0.5, 0.5, 2]), direction, 0, Infinity, true);
         const boxHit = ray_aabb_intervals(new Float32Array([0.5, 0.5, 2]), direction,
           new Float32Array([-0.7, -0.7, 0.25, 0.7, 0.7, 0.25]), 0, Infinity)[0] >= 0;
         for (let i = 0; i < 9; i += 3) positions[i] += 1.5;
         bvh.update_positions(positions);
         const bvhMoved = Array.from(bvh.closest_hit(new Float32Array([-0.3, -0.3, 2]), direction, 0, Infinity, true));
         engine.updateGeometry(0, positions.slice(0, 9)); engine.frame(0, camera, false);
-        return { inside, outside, bvhInside, bvhOutside, bvhMoved, boxHit, moved: pick(-0.3, -0.3), resources, after: engine.resourceStats() };
+        const moved = pick(-0.3, -0.3);
+        const scenePickMoved = engine.pick(new Float32Array([-0.3, -0.3, 2]), direction, 0, Infinity, true);
+        engine.replaceGeometry(1, new Float32Array([0.2, 0.2, -0.25, 0.8, 0.2, -0.25, 0.2, 0.8, -0.25]), new Uint32Array([0, 1, 2]));
+        engine.frame(0, camera, false);
+        const scenePickReplaced = engine.pick(new Float32Array([0.3, 0.3, 2]), direction, 0, Infinity, true);
+        return { inside, outside, bvhInside, bvhOutside, bvhMoved, scenePickInside, scenePickOutside, scenePickMoved, scenePickReplaced, boxHit, moved, resources, after: engine.resourceStats() };
       } finally { bvh.free(); engine.dispose(); }
     }, instanced);
     expect(result.inside).toEqual({ triangle: 1, pixel: [255, 0, 0, 255] });
@@ -99,6 +106,12 @@ for (const instanced of [false, true]) {
     expect(result.bvhInside[0]).toBe(1);
     expect(result.bvhOutside[0]).toBe(-1);
     expect(result.bvhMoved[0]).toBe(0);
+    expect(result.scenePickInside?.node).toBe(0);
+    expect(result.scenePickInside?.material).toBe(0);
+    expect(result.scenePickOutside).toBeNull();
+    expect(result.scenePickMoved?.node).toBe(1);
+    expect(result.scenePickMoved?.material).toBe(1);
+    expect(result.scenePickReplaced?.geometry).toBe(1);
     expect(result.boxHit).toBe(true);
     expect(result.moved).toEqual({ triangle: 0, pixel: [0, 0, 255, 255] });
     expect(result.after).toEqual(result.resources);

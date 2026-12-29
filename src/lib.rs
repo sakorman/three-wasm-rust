@@ -31,7 +31,6 @@ impl SceneSnapshot {
         state.ready && state.revision == self.revision
     }
 
-    #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn belongs_to(&self, scene: &SceneGraph) -> bool {
         Rc::ptr_eq(&self.state, &scene.state)
     }

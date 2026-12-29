@@ -1,12 +1,16 @@
-use crate::bounds::ray_interval;
+use crate::bounds::{ray_interval, ray_interval_f64, transform_aabb};
+use crate::math::Mat4;
+use crate::{SceneGraph, SceneSnapshot, MAX_NODES};
 use wasm_bindgen::prelude::*;
 
 const MAX_TRIANGLES: usize = 100_000;
 const MAX_RAYS: usize = 100_000;
 const BVH_BINS: usize = 8;
 const BVH_LEAF_MAX: usize = 4;
+const TLAS_LEAF_MAX: usize = 2;
 const MISS: [f64; 4] = [-1., 0., 0., 0.];
 const CLOSEST_MISS: [f64; 5] = [-1., 0., 0., 0., 0.];
+const SCENE_MISS: [f64; 6] = [-1., 0., 0., 0., 0., 0.];
 
 pub(crate) fn validate_ray(
     origin: &[f32],
@@ -220,19 +224,20 @@ fn bounds_surface_area(bounds: &[f32; 6]) -> f64 {
 }
 
 fn build_bvh_node(
-    tri_bounds: &[[f32; 6]],
+    item_bounds: &[[f32; 6]],
     centroids: &[[f64; 3]],
-    tri_order: &mut [u32],
+    order: &mut [u32],
     range_start: usize,
     depth: usize,
+    leaf_max: usize,
     nodes: &mut Vec<BvhNode>,
 ) -> usize {
     let mut node_bounds = empty_bounds();
     let mut c_min = [f64::INFINITY; 3];
     let mut c_max = [f64::NEG_INFINITY; 3];
-    for &id in tri_order.iter() {
+    for &id in order.iter() {
         let idx = id as usize;
-        node_bounds = union_bounds(&node_bounds, &tri_bounds[idx]);
+        node_bounds = union_bounds(&node_bounds, &item_bounds[idx]);
         let c = centroids[idx];
         for axis in 0..3 {
             c_min[axis] = c_min[axis].min(c[axis]);
@@ -240,11 +245,11 @@ fn build_bvh_node(
         }
     }
     let node_index = nodes.len();
-    if tri_order.len() <= BVH_LEAF_MAX {
+    if order.len() <= leaf_max {
         nodes.push(BvhNode {
             bounds: node_bounds,
             first_or_right: range_start as u32,
-            count: tri_order.len() as u32,
+            count: order.len() as u32,
         });
         return node_index;
     }
@@ -261,12 +266,12 @@ fn build_bvh_node(
             let mut counts = [0_usize; BVH_BINS];
             let mut bins = [empty_bounds(); BVH_BINS];
             let scale = BVH_BINS as f64 / span;
-            for &id in tri_order.iter() {
+            for &id in order.iter() {
                 let idx = id as usize;
                 let bin =
                     (((centroids[idx][axis] - c_min[axis]) * scale) as usize).min(BVH_BINS - 1);
                 counts[bin] += 1;
-                bins[bin] = union_bounds(&bins[bin], &tri_bounds[idx]);
+                bins[bin] = union_bounds(&bins[bin], &item_bounds[idx]);
             }
             let mut right_counts = [0_usize; BVH_BINS];
             let mut right_areas = [0_f64; BVH_BINS];
@@ -307,24 +312,24 @@ fn build_bvh_node(
 
     let mid = if let Some((axis, min_val, scale)) = best_axis {
         let mut left = 0_usize;
-        let mut right = tri_order.len();
+        let mut right = order.len();
         while left < right {
-            let idx = tri_order[left] as usize;
+            let idx = order[left] as usize;
             let bin = (((centroids[idx][axis] - min_val) * scale) as usize).min(BVH_BINS - 1);
             if bin < best_split {
                 left += 1;
             } else {
                 right -= 1;
-                tri_order.swap(left, right);
+                order.swap(left, right);
             }
         }
-        if left == 0 || left == tri_order.len() {
-            tri_order.len() / 2
+        if left == 0 || left == order.len() {
+            order.len() / 2
         } else {
             left
         }
     } else {
-        tri_order.len() / 2
+        order.len() / 2
     };
 
     nodes.push(BvhNode {
@@ -332,25 +337,43 @@ fn build_bvh_node(
         first_or_right: 0,
         count: 0,
     });
-    let (left_slice, right_slice) = tri_order.split_at_mut(mid);
+    let (left_slice, right_slice) = order.split_at_mut(mid);
     build_bvh_node(
-        tri_bounds,
+        item_bounds,
         centroids,
         left_slice,
         range_start,
         depth + 1,
+        leaf_max,
         nodes,
     );
     let right_node = build_bvh_node(
-        tri_bounds,
+        item_bounds,
         centroids,
         right_slice,
         range_start + mid,
         depth + 1,
+        leaf_max,
         nodes,
     );
     nodes[node_index].first_or_right = right_node as u32;
     node_index
+}
+
+fn refit_bvh_nodes(nodes: &mut [BvhNode], order: &[u32], leaf_bounds: impl Fn(&[u32]) -> [f32; 6]) {
+    for node_index in (0..nodes.len()).rev() {
+        let node = nodes[node_index];
+        let bounds = if node.count > 0 {
+            let start = node.first_or_right as usize;
+            let end = start + node.count as usize;
+            leaf_bounds(&order[start..end])
+        } else {
+            let left = nodes[node_index + 1].bounds;
+            let right = nodes[node.first_or_right as usize].bounds;
+            union_bounds(&left, &right)
+        };
+        nodes[node_index].bounds = bounds;
+    }
 }
 
 /// Conservative AABB BVH over an indexed triangle mesh for exact ray queries.
@@ -371,18 +394,35 @@ impl TriangleBvh {
         t_max: f64,
         cull_back_faces: bool,
     ) -> [f64; 5] {
+        self.trace_closest_f64(
+            origin.map(f64::from),
+            direction.map(f64::from),
+            t_min,
+            t_max,
+            cull_back_faces,
+        )
+    }
+
+    fn trace_closest_f64(
+        &self,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        t_min: f64,
+        t_max: f64,
+        cull_back_faces: bool,
+    ) -> [f64; 5] {
         if self.nodes.is_empty() {
             return CLOSEST_MISS;
         }
-        let root_hit = ray_interval(&self.nodes[0].bounds, &origin, &direction, t_min, t_max);
+        let root_hit = ray_interval_f64(&self.nodes[0].bounds, &origin, &direction, t_min, t_max);
         if root_hit[0] < 0. {
             return CLOSEST_MISS;
         }
-        let ray = RayFrame::new(origin.map(f64::from), direction.map(f64::from));
+        let ray = RayFrame::new(origin, direction);
         let mut best_t = t_max;
         let mut best_tri = u32::MAX;
         let mut best_weights = [0.; 3];
-        let mut stack = [(0_u32, 0_f64); 64];
+        let mut stack = [(0_u32, 0_f64); 128];
         let mut sp = 1_usize;
         stack[0] = (0, root_hit[0]);
         while sp > 0 {
@@ -410,14 +450,14 @@ impl TriangleBvh {
             }
             let left_idx = node_index + 1;
             let right_idx = node.first_or_right;
-            let left_hit = ray_interval(
+            let left_hit = ray_interval_f64(
                 &self.nodes[left_idx as usize].bounds,
                 &origin,
                 &direction,
                 t_min,
                 best_t,
             );
-            let right_hit = ray_interval(
+            let right_hit = ray_interval_f64(
                 &self.nodes[right_idx as usize].bounds,
                 &origin,
                 &direction,
@@ -489,7 +529,15 @@ impl TriangleBvh {
         }
         let mut tri_order: Vec<u32> = (0..tri_count as u32).collect();
         let mut nodes = Vec::with_capacity(tri_count * 2);
-        build_bvh_node(&tri_bounds, &centroids, &mut tri_order, 0, 0, &mut nodes);
+        build_bvh_node(
+            &tri_bounds,
+            &centroids,
+            &mut tri_order,
+            0,
+            0,
+            BVH_LEAF_MAX,
+            &mut nodes,
+        );
         Ok(Self {
             positions: stored_positions,
             indices: stored_indices,
@@ -512,26 +560,16 @@ impl TriangleBvh {
             return Err("expected finite xyz positions matching vertex count".into());
         }
         self.positions.copy_from_slice(positions.as_chunks::<3>().0);
-        for node_index in (0..self.nodes.len()).rev() {
-            let node = self.nodes[node_index];
-            let bounds = if node.count > 0 {
-                let start = node.first_or_right as usize;
-                let end = start + node.count as usize;
-                let mut merged = empty_bounds();
-                for &tri_id in &self.tri_order[start..end] {
-                    merged = union_bounds(
-                        &merged,
-                        &triangle_bounds(&self.positions, &self.indices[tri_id as usize]),
-                    );
-                }
-                merged
-            } else {
-                let left = self.nodes[node_index + 1].bounds;
-                let right = self.nodes[node.first_or_right as usize].bounds;
-                union_bounds(&left, &right)
-            };
-            self.nodes[node_index].bounds = bounds;
-        }
+        refit_bvh_nodes(&mut self.nodes, &self.tri_order, |tri_ids| {
+            let mut merged = empty_bounds();
+            for &tri_id in tri_ids {
+                merged = union_bounds(
+                    &merged,
+                    &triangle_bounds(&self.positions, &self.indices[tri_id as usize]),
+                );
+            }
+            merged
+        });
         Ok(())
     }
 
@@ -561,21 +599,513 @@ impl TriangleBvh {
         t_max: f64,
         cull_back_faces: bool,
     ) -> Result<Vec<f64>, String> {
-        if !origins.len().is_multiple_of(3)
-            || origins.len() != directions.len()
-            || origins.len() / 3 > MAX_RAYS
-        {
+        let (origin_chunks, direction_chunks) =
+            validate_ray_batch(origins, directions, t_min, t_max)?;
+        let mut results = Vec::with_capacity(origin_chunks.len() * 5);
+        for (&origin, &direction) in origin_chunks.iter().zip(direction_chunks) {
+            results.extend_from_slice(&self.trace_closest(
+                origin,
+                direction,
+                t_min,
+                t_max,
+                cull_back_faces,
+            ));
+        }
+        Ok(results)
+    }
+}
+
+type RayChunks<'a> = (&'a [[f32; 3]], &'a [[f32; 3]]);
+
+fn validate_ray_batch<'a>(
+    origins: &'a [f32],
+    directions: &'a [f32],
+    t_min: f64,
+    t_max: f64,
+) -> Result<RayChunks<'a>, String> {
+    if !origins.len().is_multiple_of(3)
+        || origins.len() != directions.len()
+        || origins.len() / 3 > MAX_RAYS
+    {
+        return Err(
+            "expected matching finite xyz origin and direction pairs, at most 100000 rays".into(),
+        );
+    }
+    let origin_chunks = origins.as_chunks::<3>().0;
+    let direction_chunks = directions.as_chunks::<3>().0;
+    for (origin, direction) in origin_chunks.iter().zip(direction_chunks) {
+        validate_ray(origin, direction, t_min, t_max)?;
+    }
+    Ok((origin_chunks, direction_chunks))
+}
+
+#[derive(Clone, Copy)]
+struct SceneInstance {
+    node: u32,
+    geometry: u32,
+    bounds: [f32; 6],
+    inv_rows: [[f64; 3]; 3],
+    translation: [f64; 3],
+    pickable: bool,
+}
+
+fn compute_instance_record(
+    graph: &SceneGraph,
+    node: u32,
+    geometry: u32,
+    geometries: &[TriangleBvh],
+    index: usize,
+) -> Result<SceneInstance, String> {
+    let offset = node as usize * 16;
+    let world: &Mat4 = graph.worlds[offset..offset + 16].try_into().unwrap();
+    let translation = [
+        f64::from(world[12]),
+        f64::from(world[13]),
+        f64::from(world[14]),
+    ];
+    let Some(local_bounds) = geometries[geometry as usize]
+        .nodes
+        .first()
+        .map(|n| n.bounds)
+    else {
+        return Ok(SceneInstance {
+            node,
+            geometry,
+            bounds: [0.; 6],
+            inv_rows: [[0.; 3]; 3],
+            translation,
+            pickable: false,
+        });
+    };
+    let bounds = transform_aabb(world, &local_bounds)
+        .map_err(|error| format!("{error} at instance {index}"))?;
+    let c0 = [world[0], world[1], world[2]].map(f64::from);
+    let c1 = [world[4], world[5], world[6]].map(f64::from);
+    let c2 = [world[8], world[9], world[10]].map(f64::from);
+    let cof0 = cross(c1, c2);
+    let cof1 = cross(c2, c0);
+    let cof2 = cross(c0, c1);
+    let det = dot(c0, cof0);
+    if det == 0. || !det.is_finite() {
+        return Ok(SceneInstance {
+            node,
+            geometry,
+            bounds,
+            inv_rows: [[0.; 3]; 3],
+            translation,
+            pickable: false,
+        });
+    }
+    let inv_rows = [
+        cof0.map(|v| v / det),
+        cof1.map(|v| v / det),
+        cof2.map(|v| v / det),
+    ];
+    let pickable = inv_rows.iter().flatten().all(|v| v.is_finite());
+    Ok(SceneInstance {
+        node,
+        geometry,
+        bounds,
+        inv_rows,
+        translation,
+        pickable,
+    })
+}
+
+fn build_tlas(instances: &[SceneInstance]) -> (Vec<BvhNode>, Vec<u32>) {
+    let mut item_bounds = Vec::with_capacity(instances.len());
+    let mut centroids = Vec::with_capacity(instances.len());
+    let mut tlas_order = Vec::with_capacity(instances.len());
+    for (id, inst) in instances.iter().enumerate() {
+        item_bounds.push(inst.bounds);
+        centroids.push([
+            0.5 * (f64::from(inst.bounds[0]) + f64::from(inst.bounds[3])),
+            0.5 * (f64::from(inst.bounds[1]) + f64::from(inst.bounds[4])),
+            0.5 * (f64::from(inst.bounds[2]) + f64::from(inst.bounds[5])),
+        ]);
+        if inst.pickable {
+            tlas_order.push(id as u32);
+        }
+    }
+    if tlas_order.is_empty() {
+        return (Vec::new(), tlas_order);
+    }
+    let mut tlas_nodes = Vec::with_capacity(tlas_order.len() * 2);
+    build_bvh_node(
+        &item_bounds,
+        &centroids,
+        &mut tlas_order,
+        0,
+        0,
+        TLAS_LEAF_MAX,
+        &mut tlas_nodes,
+    );
+    (tlas_nodes, tlas_order)
+}
+
+/// Two-level SAH scene BVH (world-space instance TLAS + local-space `TriangleBvh` BLAS).
+#[wasm_bindgen]
+pub struct SceneBvh {
+    geometries: Vec<TriangleBvh>,
+    instances: Vec<SceneInstance>,
+    tlas_nodes: Vec<BvhNode>,
+    tlas_order: Vec<u32>,
+    snapshot: Option<SceneSnapshot>,
+    tlas_dirty: bool,
+}
+
+impl Default for SceneBvh {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SceneBvh {
+    fn ensure_ready(&self, graph: &SceneGraph) -> Result<(), String> {
+        graph.ensure_ready()?;
+        if self.tlas_dirty {
             return Err(
-                "expected matching finite xyz origin and direction pairs, at most 100000 rays"
-                    .into(),
+                "scene BVH bounds are out of date; refit or rebuild before querying".into(),
             );
         }
-        let origin_chunks = origins.as_chunks::<3>().0;
-        let direction_chunks = directions.as_chunks::<3>().0;
-        for (origin, direction) in origin_chunks.iter().zip(direction_chunks) {
-            validate_ray(origin, direction, t_min, t_max)?;
+        if self.instances.is_empty() {
+            return Ok(());
         }
-        let mut results = Vec::with_capacity(origin_chunks.len() * 5);
+        let Some(snapshot) = &self.snapshot else {
+            return Err("scene BVH is not synchronized with the scene graph".into());
+        };
+        if !snapshot.belongs_to(graph) || !snapshot.is_current() {
+            return Err("scene BVH is out of date with scene graph; refit before querying".into());
+        }
+        Ok(())
+    }
+
+    fn sync_instances(&mut self, graph: &SceneGraph, rebuild_tlas: bool) -> Result<(), String> {
+        graph.ensure_ready()?;
+        if let Some(snapshot) = &self.snapshot {
+            if !snapshot.belongs_to(graph) {
+                return Err("scene BVH belongs to a different SceneGraph".into());
+            }
+        }
+        let mut updated = Vec::with_capacity(self.instances.len());
+        let mut pickable_changed = false;
+        for (index, prev) in self.instances.iter().enumerate() {
+            if prev.node as usize >= graph.node_count() {
+                return Err(format!("invalid node index at instance {index}"));
+            }
+            let next =
+                compute_instance_record(graph, prev.node, prev.geometry, &self.geometries, index)?;
+            pickable_changed |= next.pickable != prev.pickable;
+            updated.push(next);
+        }
+        let next_snapshot = graph.snapshot()?;
+        if rebuild_tlas || pickable_changed {
+            let (tlas_nodes, tlas_order) = build_tlas(&updated);
+            self.instances = updated;
+            self.tlas_nodes = tlas_nodes;
+            self.tlas_order = tlas_order;
+        } else {
+            self.instances = updated;
+            let instances = &self.instances;
+            refit_bvh_nodes(&mut self.tlas_nodes, &self.tlas_order, |inst_ids| {
+                let mut merged = empty_bounds();
+                for &inst_id in inst_ids {
+                    merged = union_bounds(&merged, &instances[inst_id as usize].bounds);
+                }
+                merged
+            });
+        }
+        self.snapshot = Some(next_snapshot);
+        self.tlas_dirty = false;
+        Ok(())
+    }
+
+    fn trace_closest(
+        &self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        t_min: f64,
+        t_max: f64,
+        cull_back_faces: bool,
+    ) -> [f64; 6] {
+        if self.tlas_nodes.is_empty() {
+            return SCENE_MISS;
+        }
+        let root_hit = ray_interval(
+            &self.tlas_nodes[0].bounds,
+            &origin,
+            &direction,
+            t_min,
+            t_max,
+        );
+        if root_hit[0] < 0. {
+            return SCENE_MISS;
+        }
+        let dir_f64 = direction.map(f64::from);
+        let origin_f64 = origin.map(f64::from);
+        let mut best_t = t_max;
+        let mut best_inst = u32::MAX;
+        let mut best_tri = u32::MAX;
+        let mut best_weights = [0.; 3];
+        let mut stack = [(0_u32, 0_f64); 128];
+        let mut sp = 1_usize;
+        stack[0] = (0, root_hit[0]);
+        while sp > 0 {
+            sp -= 1;
+            let (node_index, node_enter) = stack[sp];
+            if node_enter > best_t {
+                continue;
+            }
+            let node = self.tlas_nodes[node_index as usize];
+            if node.count > 0 {
+                let start = node.first_or_right as usize;
+                let end = start + node.count as usize;
+                for &inst_id in &self.tlas_order[start..end] {
+                    let inst = &self.instances[inst_id as usize];
+                    let inst_hit = ray_interval(&inst.bounds, &origin, &direction, t_min, best_t);
+                    if inst_hit[0] < 0. {
+                        continue;
+                    }
+                    let rel = subtract(origin_f64, inst.translation);
+                    let local_origin = [
+                        dot(inst.inv_rows[0], rel),
+                        dot(inst.inv_rows[1], rel),
+                        dot(inst.inv_rows[2], rel),
+                    ];
+                    let local_dir = [
+                        dot(inst.inv_rows[0], dir_f64),
+                        dot(inst.inv_rows[1], dir_f64),
+                        dot(inst.inv_rows[2], dir_f64),
+                    ];
+                    let hit = self.geometries[inst.geometry as usize].trace_closest_f64(
+                        local_origin,
+                        local_dir,
+                        t_min,
+                        best_t,
+                        cull_back_faces,
+                    );
+                    if hit[0] >= 0. {
+                        let hit_tri = hit[0] as u32;
+                        let hit_t = hit[1];
+                        if hit_t < best_t
+                            || (hit_t == best_t
+                                && (inst_id < best_inst
+                                    || (inst_id == best_inst && hit_tri < best_tri)))
+                        {
+                            best_t = hit_t;
+                            best_inst = inst_id;
+                            best_tri = hit_tri;
+                            best_weights = [hit[2], hit[3], hit[4]];
+                        }
+                    }
+                }
+                continue;
+            }
+            let left_idx = node_index + 1;
+            let right_idx = node.first_or_right;
+            let left_hit = ray_interval(
+                &self.tlas_nodes[left_idx as usize].bounds,
+                &origin,
+                &direction,
+                t_min,
+                best_t,
+            );
+            let right_hit = ray_interval(
+                &self.tlas_nodes[right_idx as usize].bounds,
+                &origin,
+                &direction,
+                t_min,
+                best_t,
+            );
+            match (left_hit[0] >= 0., right_hit[0] >= 0.) {
+                (true, true) => {
+                    if left_hit[0] <= right_hit[0] {
+                        stack[sp] = (right_idx, right_hit[0]);
+                        stack[sp + 1] = (left_idx, left_hit[0]);
+                    } else {
+                        stack[sp] = (left_idx, left_hit[0]);
+                        stack[sp + 1] = (right_idx, right_hit[0]);
+                    }
+                    sp += 2;
+                }
+                (true, false) => {
+                    stack[sp] = (left_idx, left_hit[0]);
+                    sp += 1;
+                }
+                (false, true) => {
+                    stack[sp] = (right_idx, right_hit[0]);
+                    sp += 1;
+                }
+                (false, false) => {}
+            }
+        }
+        if best_inst == u32::MAX {
+            SCENE_MISS
+        } else {
+            [
+                f64::from(best_inst),
+                f64::from(best_tri),
+                best_t,
+                best_weights[0],
+                best_weights[1],
+                best_weights[2],
+            ]
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl SceneBvh {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self {
+            geometries: Vec::new(),
+            instances: Vec::new(),
+            tlas_nodes: Vec::new(),
+            tlas_order: Vec::new(),
+            snapshot: None,
+            tlas_dirty: false,
+        }
+    }
+
+    pub fn geometry_count(&self) -> usize {
+        self.geometries.len()
+    }
+
+    pub fn instance_count(&self) -> usize {
+        self.instances.len()
+    }
+
+    pub fn tlas_node_count(&self) -> usize {
+        self.tlas_nodes.len()
+    }
+
+    /// Register one indexed mesh geometry, returning its geometry ID for instancing.
+    pub fn add_geometry(&mut self, positions: &[f32], indices: &[u32]) -> Result<u32, String> {
+        let bvh = TriangleBvh::new(positions, indices)?;
+        let id = self.geometries.len() as u32;
+        self.geometries.push(bvh);
+        Ok(id)
+    }
+
+    /// Refit an existing geometry BLAS after vertex deformation. Call `refit` or `rebuild` before querying.
+    pub fn update_geometry_positions(
+        &mut self,
+        geometry_id: u32,
+        positions: &[f32],
+    ) -> Result<(), String> {
+        let geometry = self
+            .geometries
+            .get_mut(geometry_id as usize)
+            .ok_or_else(|| format!("invalid geometry id {geometry_id}"))?;
+        geometry.update_positions(positions)?;
+        if !self.instances.is_empty() {
+            self.tlas_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Replace an existing geometry BLAS transactionally. Call `refit` or `rebuild` before querying.
+    pub fn replace_geometry(
+        &mut self,
+        geometry_id: u32,
+        positions: &[f32],
+        indices: &[u32],
+    ) -> Result<(), String> {
+        if geometry_id as usize >= self.geometries.len() {
+            return Err(format!("invalid geometry id {geometry_id}"));
+        }
+        let bvh = TriangleBvh::new(positions, indices)?;
+        self.geometries[geometry_id as usize] = bvh;
+        if !self.instances.is_empty() {
+            self.tlas_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Bind mesh instances to scene-graph nodes and registered geometries, building the SAH TLAS.
+    pub fn set_instances(
+        &mut self,
+        graph: &SceneGraph,
+        nodes: &[u32],
+        geometries: &[u32],
+    ) -> Result<(), String> {
+        graph.ensure_ready()?;
+        if nodes.len() > MAX_NODES || geometries.len() != nodes.len() {
+            return Err(
+                "expected matching node and geometry indices for at most 100000 instances".into(),
+            );
+        }
+        for (index, (&node, &geometry)) in nodes.iter().zip(geometries).enumerate() {
+            if node as usize >= graph.node_count() || geometry as usize >= self.geometries.len() {
+                return Err(format!(
+                    "invalid node or geometry index at instance {index}"
+                ));
+            }
+        }
+        let mut next_instances = Vec::with_capacity(nodes.len());
+        for (index, (&node, &geometry)) in nodes.iter().zip(geometries).enumerate() {
+            next_instances.push(compute_instance_record(
+                graph,
+                node,
+                geometry,
+                &self.geometries,
+                index,
+            )?);
+        }
+        let next_snapshot = graph.snapshot()?;
+        let (tlas_nodes, tlas_order) = build_tlas(&next_instances);
+        self.instances = next_instances;
+        self.tlas_nodes = tlas_nodes;
+        self.tlas_order = tlas_order;
+        self.snapshot = Some(next_snapshot);
+        self.tlas_dirty = false;
+        Ok(())
+    }
+
+    /// Update world-space instance AABBs and inverse transforms and refit the TLAS in O(N).
+    pub fn refit(&mut self, graph: &SceneGraph) -> Result<(), String> {
+        self.sync_instances(graph, false)
+    }
+
+    /// Update world-space instance AABBs and inverse transforms and rebuild the SAH TLAS.
+    pub fn rebuild(&mut self, graph: &SceneGraph) -> Result<(), String> {
+        self.sync_instances(graph, true)
+    }
+
+    /// Closest hit in world coordinates: `[instance_index, triangle_index, t, w0, w1, w2]` or `[-1, 0, 0, 0, 0, 0]`.
+    pub fn closest_hit(
+        &self,
+        graph: &SceneGraph,
+        origin: &[f32],
+        direction: &[f32],
+        t_min: f64,
+        t_max: f64,
+        cull_back_faces: bool,
+    ) -> Result<Vec<f64>, String> {
+        validate_ray(origin, direction, t_min, t_max)?;
+        self.ensure_ready(graph)?;
+        let origin: [f32; 3] = origin.try_into().unwrap();
+        let direction: [f32; 3] = direction.try_into().unwrap();
+        Ok(self
+            .trace_closest(origin, direction, t_min, t_max, cull_back_faces)
+            .to_vec())
+    }
+
+    /// Closest hit for each ray in packed `[x, y, z, ...]` batches (6 floats per ray).
+    pub fn ray_hits_batch(
+        &self,
+        graph: &SceneGraph,
+        origins: &[f32],
+        directions: &[f32],
+        t_min: f64,
+        t_max: f64,
+        cull_back_faces: bool,
+    ) -> Result<Vec<f64>, String> {
+        let (origin_chunks, direction_chunks) =
+            validate_ray_batch(origins, directions, t_min, t_max)?;
+        self.ensure_ready(graph)?;
+        let mut results = Vec::with_capacity(origin_chunks.len() * 6);
         for (&origin, &direction) in origin_chunks.iter().zip(direction_chunks) {
             results.extend_from_slice(&self.trace_closest(
                 origin,
@@ -985,5 +1515,268 @@ mod tests {
             .closest_hit(&[10.25, -4.75, 5.], &[0., 0., -1.], 0., 10., false)
             .unwrap();
         assert_eq!(moved_far[0], 2.);
+    }
+
+    #[test]
+    fn scene_bvh_matches_world_to_local_linear_hits_across_transforms_and_reflections() {
+        let cube_pos = [
+            -1., -1., 1., 1., -1., 1., 1., 1., 1., -1., 1., 1., -1., -1., -1., -1., 1., -1., 1.,
+            1., -1., 1., -1., -1.,
+        ];
+        let cube_idx = [
+            0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 3, 2, 6, 3, 6, 5, 4, 7, 1, 4, 1, 0, 1, 7, 6, 1, 6,
+            2, 4, 0, 3, 4, 3, 5,
+        ];
+        let tri_pos = [-1., -1., 0., 1., -1., 0., 0., 1., 0.];
+        let tri_idx = [0, 1, 2];
+
+        // Parent node 0 mirrored (-1, 1, 1), rotated child 1, sheared/scaled root 2, zero-scale 3.
+        let mut graph = SceneGraph::new(
+            &[-1, 0, -1, -1, -1],
+            &[
+                0.,
+                0.,
+                -2.,
+                0.,
+                0.,
+                0.,
+                1.,
+                -1.,
+                1.,
+                1., // node 0: mirrored parent
+                -2.5,
+                0.5,
+                -1.,
+                0.,
+                0.38268343,
+                0.,
+                0.923_879_5,
+                1.5,
+                2.,
+                0.5, // node 1: child
+                2.,
+                0.,
+                -4.,
+                0.,
+                0.,
+                0.25881905,
+                0.965_925_8,
+                1.2,
+                0.8,
+                1.5, // node 2
+                0.,
+                0.,
+                -1.,
+                0.,
+                0.,
+                0.,
+                1.,
+                0.,
+                1.,
+                1., // node 3: zero-scale singular
+                -2.5,
+                0.5,
+                -3.,
+                0.,
+                0.,
+                0.,
+                1.,
+                1.,
+                1.,
+                1., // node 4: empty geometry
+            ],
+        )
+        .unwrap();
+
+        let mut scene = SceneBvh::new();
+        let g_cube = scene.add_geometry(&cube_pos, &cube_idx).unwrap();
+        let g_tri = scene.add_geometry(&tri_pos, &tri_idx).unwrap();
+        let g_empty = scene.add_geometry(&tri_pos, &[]).unwrap();
+        scene
+            .set_instances(
+                &graph,
+                &[1, 2, 0, 3, 4],
+                &[g_cube, g_tri, g_tri, g_cube, g_empty],
+            )
+            .unwrap();
+        assert_eq!(scene.geometry_count(), 3);
+        assert_eq!(scene.instance_count(), 5);
+        assert!(scene.tlas_node_count() > 0);
+
+        let linear_pick = |g: &SceneGraph,
+                           origin: [f32; 3],
+                           direction: [f32; 3],
+                           t_min: f64,
+                           t_max: f64,
+                           cull: bool|
+         -> [f64; 6] {
+            let mut best = SCENE_MISS;
+            let mut best_t = t_max;
+            let mut best_inst = u32::MAX;
+            let mut best_tri = u32::MAX;
+            let origin_f64 = origin.map(f64::from);
+            let dir_f64 = direction.map(f64::from);
+            let instances = [
+                (0_u32, 1_usize, &cube_pos[..], &cube_idx[..]),
+                (1, 2, &tri_pos[..], &tri_idx[..]),
+                (2, 0, &tri_pos[..], &tri_idx[..]),
+                (3, 3, &cube_pos[..], &cube_idx[..]),
+            ];
+            for (inst_id, node, pos, idx) in instances {
+                let off = node * 16;
+                let world: &Mat4 = g.worlds[off..off + 16].try_into().unwrap();
+                let c0 = [world[0], world[1], world[2]].map(f64::from);
+                let c1 = [world[4], world[5], world[6]].map(f64::from);
+                let c2 = [world[8], world[9], world[10]].map(f64::from);
+                let cof0 = cross(c1, c2);
+                let cof1 = cross(c2, c0);
+                let cof2 = cross(c0, c1);
+                let det = dot(c0, cof0);
+                if det == 0. || !det.is_finite() {
+                    continue;
+                }
+                let inv = [
+                    cof0.map(|v| v / det),
+                    cof1.map(|v| v / det),
+                    cof2.map(|v| v / det),
+                ];
+                let trans = [world[12], world[13], world[14]].map(f64::from);
+                let rel = subtract(origin_f64, trans);
+                let lo = [dot(inv[0], rel), dot(inv[1], rel), dot(inv[2], rel)];
+                let ld = [
+                    dot(inv[0], dir_f64),
+                    dot(inv[1], dir_f64),
+                    dot(inv[2], dir_f64),
+                ];
+                let frame = RayFrame::new(lo, ld);
+                let pos_chunks = pos.as_chunks::<3>().0;
+                for (tri_id, tri) in idx.as_chunks::<3>().0.iter().enumerate() {
+                    let tri_id = tri_id as u32;
+                    let verts = tri.map(|id| pos_chunks[id as usize].map(f64::from));
+                    let hit = intersect_triangle(&frame, verts, [t_min, best_t], cull);
+                    if hit[0] >= 0.
+                        && (hit[0] < best_t
+                            || (hit[0] == best_t
+                                && (inst_id < best_inst
+                                    || (inst_id == best_inst && tri_id < best_tri))))
+                    {
+                        best_t = hit[0];
+                        best_inst = inst_id;
+                        best_tri = tri_id;
+                        best = [
+                            f64::from(inst_id),
+                            f64::from(tri_id),
+                            hit[0],
+                            hit[1],
+                            hit[2],
+                            hit[3],
+                        ];
+                    }
+                }
+            }
+            best
+        };
+
+        let mut origins = Vec::new();
+        let mut directions = Vec::new();
+        for ix in -4..=4 {
+            for iy in -2..=2 {
+                let ox = ix as f32 * 0.7;
+                let oy = iy as f32 * 0.7;
+                origins.extend_from_slice(&[ox, oy, 5.]);
+                directions.extend_from_slice(&[0.05 * ix as f32, -0.04 * iy as f32, -1.]);
+            }
+        }
+        for cull in [false, true] {
+            let batch = scene
+                .ray_hits_batch(&graph, &origins, &directions, 0., 20., cull)
+                .unwrap();
+            let mut hit_count = 0;
+            for (r, (o, d)) in origins
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(directions.as_chunks::<3>().0)
+                .enumerate()
+            {
+                let single = scene.closest_hit(&graph, o, d, 0., 20., cull).unwrap();
+                let expected = linear_pick(&graph, *o, *d, 0., 20., cull);
+                assert_eq!(single, expected, "cull={cull} ray={r}");
+                assert_eq!(&batch[r * 6..r * 6 + 6], &expected);
+                if single[0] >= 0. {
+                    hit_count += 1;
+                }
+            }
+            assert!(hit_count > 5);
+        }
+
+        // Dynamic transform + singular->invertible transition via refit and geometry deformation.
+        graph
+            .set_transform(3, &[0., 0., 2., 0., 0., 0., 1., 0.5, 0.5, 0.5])
+            .unwrap();
+        assert!(scene
+            .closest_hit(&graph, &[0., 0., 5.], &[0., 0., -1.], 0., 20., true)
+            .is_err());
+        graph.update_world_matrices().unwrap();
+        assert!(scene
+            .closest_hit(&graph, &[0., 0., 5.], &[0., 0., -1.], 0., 20., true)
+            .is_err());
+        scene.refit(&graph).unwrap();
+        let hit_scaled = scene
+            .closest_hit(&graph, &[0., 0., 5.], &[0., 0., -1.], 0., 20., true)
+            .unwrap();
+        assert_eq!(hit_scaled[0], 3.);
+
+        let moved_tri = [-1., -1., 1., 1., -1., 1., 0., 1., 1.];
+        scene.update_geometry_positions(g_tri, &moved_tri).unwrap();
+        assert!(scene
+            .closest_hit(&graph, &[0., 0., 5.], &[0., 0., -1.], 0., 20., true)
+            .is_err());
+        scene.rebuild(&graph).unwrap();
+        let hit_after = scene
+            .closest_hit(&graph, &[2., 0., 5.], &[0., 0., -1.], 0., 20., true)
+            .unwrap();
+        assert_eq!(hit_after[0], 1.);
+    }
+
+    #[test]
+    fn scene_bvh_tie_breaks_by_instance_order_and_rejects_invalid_updates() {
+        let graph = SceneGraph::new(
+            &[-1, -1],
+            &[
+                0., 0., 0., 0., 0., 0., 1., 1., 1., 1., // inst 0
+                0., 0., 0., 0., 0., 0., 1., 1., 1., 1., // inst 1 (coincident)
+            ],
+        )
+        .unwrap();
+        let other_graph =
+            SceneGraph::new(&[-1], &[0., 0., 0., 0., 0., 0., 1., 1., 1., 1.]).unwrap();
+        let mut scene = SceneBvh::new();
+        let g = scene.add_geometry(&TRIANGLE, &[0, 1, 2]).unwrap();
+        scene.set_instances(&graph, &[0, 1], &[g, g]).unwrap();
+
+        let hit = scene
+            .closest_hit(&graph, &[0.2, 0.2, 2.], &[0., 0., -1.], 0., 10., false)
+            .unwrap();
+        assert_eq!(hit[0], 0.);
+        assert!(scene
+            .closest_hit(
+                &other_graph,
+                &[0.2, 0.2, 2.],
+                &[0., 0., -1.],
+                0.,
+                10.,
+                false
+            )
+            .is_err());
+        assert!(scene.update_geometry_positions(9, &TRIANGLE).is_err());
+        assert!(scene.set_instances(&graph, &[0, 5], &[g, g]).is_err());
+        // Failed updates preserve valid existing scene BVH.
+        assert_eq!(
+            scene
+                .closest_hit(&graph, &[0.2, 0.2, 2.], &[0., 0., -1.], 0., 10., false)
+                .unwrap()[0],
+            0.
+        );
     }
 }

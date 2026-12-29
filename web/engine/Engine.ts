@@ -1,8 +1,8 @@
-import { SceneGraph, RenderQueue, EngineRenderer } from '../../pkg/three_wasm_rust.js';
+import { SceneGraph, RenderQueue, EngineRenderer, SceneBvh } from '../../pkg/three_wasm_rust.js';
 import { ContextLifecycle } from './ContextLifecycle.ts';
 import { validateBounds } from './bounds.ts';
 import { geometryBounds } from './geometry.ts';
-import type { CameraFrame, CpuResourceStats, EngineScene, SceneBackend, FrameStats, DrawTimer, MaterialData, GpuResourceStats } from './types.ts';
+import type { CameraFrame, CpuResourceStats, EngineScene, SceneBackend, FrameStats, DrawTimer, MaterialData, GpuResourceStats, ScenePickHit } from './types.ts';
 
 /** The engine path has no Three.js dependency. Call init() from the WASM package first. */
 export class Engine implements SceneBackend {
@@ -12,12 +12,17 @@ export class Engine implements SceneBackend {
   readonly queue: RenderQueue;
   readonly context: ContextLifecycle;
   private renderer: EngineRenderer | undefined;
+  private picker: SceneBvh | undefined;
+  private pickerDirty = false;
   private lastTime = NaN;
   private disposed = false;
   private materials: MaterialData[];
   private geometries: { positions: Float32Array; indices: Uint32Array }[];
   private batchGeometries: Uint32Array;
   private batchMaterials: Uint32Array;
+  private readonly meshNodes: Uint32Array;
+  private readonly instanceGeometries: Uint32Array;
+  private readonly instanceMaterials: Uint32Array;
   private animatedNodes: Uint32Array;
 
   constructor(
@@ -31,6 +36,9 @@ export class Engine implements SceneBackend {
     }));
     this.batchGeometries = data.batchGeometries.slice();
     this.batchMaterials = data.batchMaterials.slice();
+    this.meshNodes = data.meshNodes.slice();
+    this.instanceGeometries = Uint32Array.from(data.groups, (group) => data.batchGeometries[group]);
+    this.instanceMaterials = Uint32Array.from(data.groups, (group) => data.batchMaterials[group]);
     this.materials = data.materials.map((material) => ({
       ...material,
       color: [...material.color],
@@ -126,6 +134,10 @@ export class Engine implements SceneBackend {
       this.renderer.update_geometry(id, copy);
     }
     this.queue.set_group_bounds(Uint32Array.from(groups), bounds.center, bounds.radius);
+    if (this.picker) {
+      this.picker.update_geometry_positions(id, copy);
+      this.pickerDirty = true;
+    }
     this.geometries[id].positions = copy;
   }
 
@@ -148,6 +160,10 @@ export class Engine implements SceneBackend {
       this.renderer.replace_geometry(id, copy, indexCopy);
     }
     this.queue.set_group_bounds(Uint32Array.from(groups), bounds.center, bounds.radius);
+    if (this.picker) {
+      this.picker.replace_geometry(id, copy, indexCopy);
+      this.pickerDirty = true;
+    }
     this.geometries[id] = { positions: copy, indices: indexCopy };
   }
 
@@ -163,6 +179,7 @@ export class Engine implements SceneBackend {
     }
     if (this.instanced) this.graph.update_world_matrices();
     else this.graph.update_all_world_matrices();
+    if (this.picker && this.graph.updated_count() > 0) this.pickerDirty = true;
     const afterUpdate = performance.now();
     if (this.instanced) this.queue.prepare(this.graph, camera.viewProjection, culling);
     else this.queue.prepare_direct(this.graph, camera.viewProjection, culling);
@@ -186,6 +203,49 @@ export class Engine implements SceneBackend {
       updated: this.graph.updated_count(),
     };
   }
+  /** Lazily builds and queries a two-level scene BVH, mapping hits back to node, geometry, and material. */
+  pick(
+    origin: Float32Array,
+    direction: Float32Array,
+    tMin = 0,
+    tMax = Infinity,
+    cullBackFaces = true,
+  ): ScenePickHit | null {
+    if (this.disposed || this.context.state === 'disposed') throw new Error('Engine is disposed');
+    if (!this.picker) {
+      const picker = new SceneBvh();
+      try {
+        for (const geometry of this.geometries) picker.add_geometry(geometry.positions, geometry.indices);
+        picker.set_instances(this.graph, this.meshNodes, this.instanceGeometries);
+        this.picker = picker;
+        this.pickerDirty = false;
+      } catch (error) {
+        picker.free();
+        throw error;
+      }
+    } else if (this.pickerDirty) {
+      this.picker.refit(this.graph);
+      this.pickerDirty = false;
+    }
+    const raw = this.picker.closest_hit(this.graph, origin, direction, tMin, tMax, cullBackFaces);
+    if (raw[0] < 0) return null;
+    const instance = raw[0], distance = raw[2];
+    return {
+      instance,
+      node: this.meshNodes[instance],
+      geometry: this.instanceGeometries[instance],
+      material: this.instanceMaterials[instance],
+      triangle: raw[1],
+      distance,
+      weights: [raw[3], raw[4], raw[5]],
+      point: [
+        origin[0] + distance * direction[0],
+        origin[1] + distance * direction[1],
+        origin[2] + distance * direction[2],
+      ],
+    };
+  }
+
   /** Current GPU allocation snapshot. Lost, failed and disposed engines report zero. */
   resourceStats(): GpuResourceStats {
     if (this.disposed || !this.renderer) return {
@@ -224,6 +284,8 @@ export class Engine implements SceneBackend {
     if (this.disposed) return;
     this.disposed = true;
     this.context.dispose();
+    this.picker?.free();
+    this.picker = undefined;
     this.renderer?.free();
     this.renderer = undefined;
     this.queue.free();

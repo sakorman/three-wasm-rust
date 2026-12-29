@@ -78,6 +78,16 @@ export interface DrawTimer {
   begin(): void;
   end(): void;
 }
+export interface ScenePickHit {
+  instance: number;
+  node: number;
+  geometry: number;
+  material: number;
+  triangle: number;
+  distance: number;
+  weights: [number, number, number];
+  point: [number, number, number];
+}
 export const backendNames: Record<Backend, string> = {
   rust: 'Rust 引擎 · 实例化',
   'rust-direct': 'Rust 引擎 · 逐对象',

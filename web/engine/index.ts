@@ -1,6 +1,6 @@
 export { default as init } from '../../pkg/three_wasm_rust.js';
 export { SceneGraph, RenderQueue, EngineRenderer } from '../../pkg/three_wasm_rust.js';
-export { TriangleBvh, ray_aabb_intervals, ray_triangle_hits } from '../../pkg/three_wasm_rust.js';
+export { SceneBvh, TriangleBvh, ray_aabb_intervals, ray_triangle_hits } from '../../pkg/three_wasm_rust.js';
 export { gaussian_screen_bounds } from '../../pkg/three_wasm_rust.js';
 export { gaussian_filter_screen_covariances } from '../../pkg/three_wasm_rust.js';
 export { gaussian_project_covariances } from '../../pkg/three_wasm_rust.js';
@@ -35,4 +35,4 @@ export { ContextLifecycle } from './ContextLifecycle.ts';
 export { OrbitCamera } from './camera.ts';
 export { box, sphere, cylinder, geometryBounds } from './geometry.ts';
 export { createEngineScene } from './scenes.ts';
-export type { EngineScene, GeometryData, MaterialData, CameraFrame, FrameStats, CpuResourceStats, GpuResourceStats } from './types.ts';
+export type { EngineScene, GeometryData, MaterialData, CameraFrame, FrameStats, CpuResourceStats, GpuResourceStats, ScenePickHit } from './types.ts';

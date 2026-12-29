@@ -1,0 +1,50 @@
+{
+  "baselineCommit": "f66947cdccf9d72bcf064a2f6849736b4d6c9f50",
+  "baselineWasmSha256": "1157d97f6b81f7641cc15920df3f2a8de3f55033ccf18123942dcda1363f5f0a",
+  "currentWasmSha256": "8f054fb4a2770fdb942624d6c65abf125ac07195c18abbb6eb10fd7d4e2a927c",
+  "node": "v20.20.2",
+  "platform": "darwin",
+  "arch": "arm64",
+  "cpu": "Apple M5",
+  "warmup": 3,
+  "rounds": 9,
+  "scope": "256 world-space rays across multi-instance hierarchical scenes (mixed rotation, scaling, and reflections). Compares f66947c world_aabbs + linear ray_aabb_intervals + JS inverse + TriangleBvh against two-level Rust SceneBvh (SAH TLAS + BLAS + f64 affine inverse + t_best pruning).",
+  "results": [
+    {
+      "instances": 256,
+      "tlasNodes": 255,
+      "effectiveTriangles": 348160,
+      "rayCount": 256,
+      "hitCount": 64,
+      "singleEqualsBatch": true,
+      "idMatches": true,
+      "maxTDiff": 6.390311773074586e-7,
+      "firstMismatch": null,
+      "baselineLinearAabbPlusBlasMedianMs": 1.026,
+      "sceneBvhSingleMedianMs": 0.174,
+      "sceneBvhBatchMedianMs": 0.092,
+      "tlasRebuildMedianMs": 0.082,
+      "tlasRefitMedianMs": 0.022,
+      "baseTriangleBvhMedianMs": 0.08,
+      "curTriangleBvhMedianMs": 0.078
+    },
+    {
+      "instances": 1024,
+      "tlasNodes": 1023,
+      "effectiveTriangles": 1392640,
+      "rayCount": 256,
+      "hitCount": 104,
+      "singleEqualsBatch": true,
+      "idMatches": true,
+      "maxTDiff": 0.000004038276364859428,
+      "firstMismatch": null,
+      "baselineLinearAabbPlusBlasMedianMs": 3.089,
+      "sceneBvhSingleMedianMs": 0.191,
+      "sceneBvhBatchMedianMs": 0.115,
+      "tlasRebuildMedianMs": 0.366,
+      "tlasRefitMedianMs": 0.086,
+      "baseTriangleBvhMedianMs": 0.079,
+      "curTriangleBvhMedianMs": 0.077
+    }
+  ]
+}

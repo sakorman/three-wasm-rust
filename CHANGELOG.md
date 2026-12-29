@@ -2,6 +2,18 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-29 · 新增两级场景 BVH（`SceneBvh`）与引擎坐标拾取映射（`Engine.pick`）
+
+- `src/bounds.rs` 抽取 `ray_interval_f64`，`src/ray.rs` 复用 `build_bvh_node` 与抽取后的 `refit_bvh_nodes` 实现并经 `web/engine/index.ts` 导出 `SceneBvh`：
+  - `add_geometry` / `update_geometry_positions` / `replace_geometry` 管理共享 `TriangleBvh` BLAS 并在几何更新时原子标记 `tlas_dirty`；`set_instances` / `refit` / `rebuild` 利用 `bounds::transform_aabb` 计算世界 AABB 并构建或自底向上 refit 8 桶 SAH TLAS，预计算各实例 `f64` 3×3 仿射逆矩阵与平移（退化/奇异实例自动跳过而不阻塞其余有效实例），配合 `SceneSnapshot` 阻止过时 `SceneGraph` 查询。
+  - `closest_hit` 与 `ray_hits_batch`（支持至多 `100,000` 条射线）按近子包围盒优先栈序遍历 TLAS 并即时收缩 `t_best`，以 `f64` 将世界射线转换至局部坐标调用 `TriangleBvh` 且按距离与实例/三角形序号确定性破平局，返回 `[instance_index, triangle_index, t, w0, w1, w2]`（未命中返回 `[-1, 0, 0, 0, 0, 0]`）。
+- `web/engine/Engine.ts` 与 `web/engine/types.ts` 新增懒加载 `Engine.pick(...) -> ScenePickHit | null`，将拾取结果映射为 `{ instance, node, geometry, material, triangle, distance, weights, point }`，在 `updateGeometry` / `replaceGeometry` / `frame`（存在世界矩阵变更时）同步维护并在 `dispose()` 时释放，未调用 `pick` 时保持原有渲染路径零额外开销。
+- Apple M5、Node v20.20.2、`arm64`、3 轮预热与 9 轮采样（[两级场景 BVH 与线性 AABB+BLAS 对照](docs/benchmarks/2026-12-29-scene-bvh.json)，对比基线 `f66947c` `world_aabbs + ray_aabb_intervals` 线性扫盒及 JS 逆变换后逐命中调用 `TriangleBvh.closest_hit`，256 条世界空间射线、旋转/缩放/镜像混合实例，`cull_back_faces = true`，`singleEqualsBatch: true`、`idMatches: true`、`firstMismatch: null`）：
+  - `256` 实例（`255` 个 TLAS 节点、`348,160` 有效三角形、`64` 次命中）：基线中位数 `1.026 ms`，`SceneBvh.closest_hit` 累计 `0.174 ms`（约 `5.9×`）、`ray_hits_batch` `0.092 ms`（约 `11.2×`），TLAS 重建 `0.082 ms`、refit `0.022 ms`；与基线 JS `f32` 局部射线量化路径最大 `t` 差 `6.39e-7`（`SceneBvh` 保留全 `f64` 局部射线变换）；原 `TriangleBvh.closest_hit` `0.080 → 0.078 ms`（无退化）。
+  - `1,024` 实例（`1,023` 个 TLAS 节点、`1,392,640` 有效三角形、`104` 次命中）：基线中位数 `3.089 ms`，`SceneBvh.closest_hit` `0.191 ms`（约 `16.2×`）、`ray_hits_batch` `0.115 ms`（约 `26.9×`），TLAS 重建 `0.366 ms`、refit `0.086 ms`；最大 `t` 差 `4.04e-6`；原 `TriangleBvh.closest_hit` `0.079 → 0.077 ms`（无退化）。
+- Rust 105 项单元测试（含层级仿射变换、负行列式镜像、零缩放退化、动画 refit、几何变形/替换及过时状态拒绝）、rustfmt、原生与 WASM Clippy、Node 149 项集成测试、16 项空间查询/镜像/资源 Chromium 浏览器测试（含 `Engine.pick` 命中、更新、几何替换与资源快照校验）、TypeScript strict、WASM 发行构建与 Vite 生产构建通过。已知限制：`SceneBvh` 仅覆盖索引三角网格并由 `Engine.pick` 懒构建；实例大幅重排后仅调用 `refit` 可能降低 SAH 质量，可调用 `rebuild` 恢复；负行列式镜像实例沿用引擎 `mirrors` 前向面渲染语义，以翻面后可见正面为准。
+- 两级 TLAS/BLAS 与世界到局部射线变换参考 Pharr、Jakob、Humphreys《[Physically Based Rendering（第 4 版）](https://pbr-book.org/4ed/Primitives_and_Intersection_Acceleration/Bounding_Volume_Hierarchies)》的 `TransformedPrimitive` / `BVHAggregate` 设计与 Wald（2007）[SAH BVH 构建](https://doi.org/10.1109/RT.2007.4342598)。
+
 ## 2026-12-28 · 新增索引三角形 SAH BVH 构建、动态 refit 与批量最近命中查询
 
 - `src/ray.rs` 新增并经 `web/engine/index.ts` 导出 `TriangleBvh`，在保持精确双精度水位线求交及原有 `ray_triangle_hits` 接口语义不变的前提下解决高面数三角网格线性拾取开销：

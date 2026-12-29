@@ -48,17 +48,18 @@ pub(crate) fn transform_aabb(matrix: &Mat4, bounds: &[f32; 6]) -> Result<[f32; 6
     Ok(result)
 }
 
-/// Clip a forward ray parameter interval against a finite, ordered AABB.
-pub(crate) fn ray_interval(
+/// Clip a forward ray parameter interval (in f64) against a finite, ordered AABB.
+#[inline(always)]
+pub(crate) fn ray_interval_f64(
     bounds: &[f32; 6],
-    origin: &[f32; 3],
-    direction: &[f32; 3],
+    origin: &[f64; 3],
+    direction: &[f64; 3],
     mut enter: f64,
     mut exit: f64,
 ) -> [f64; 2] {
     for axis in 0..3 {
-        let o = f64::from(origin[axis]);
-        let d = f64::from(direction[axis]);
+        let o = origin[axis];
+        let d = direction[axis];
         if d == 0. {
             // Includes negative zero; avoid 0 * infinity on a slab boundary.
             if o < f64::from(bounds[axis]) || o > f64::from(bounds[axis + 3]) {
@@ -81,6 +82,24 @@ pub(crate) fn ray_interval(
         }
     }
     [enter, exit]
+}
+
+/// Clip a forward ray parameter interval against a finite, ordered AABB.
+#[inline(always)]
+pub(crate) fn ray_interval(
+    bounds: &[f32; 6],
+    origin: &[f32; 3],
+    direction: &[f32; 3],
+    enter: f64,
+    exit: f64,
+) -> [f64; 2] {
+    ray_interval_f64(
+        bounds,
+        &origin.map(f64::from),
+        &direction.map(f64::from),
+        enter,
+        exit,
+    )
 }
 
 #[cfg(test)]
