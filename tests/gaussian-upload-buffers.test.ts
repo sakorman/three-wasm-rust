@@ -404,3 +404,26 @@ test('Gaussian upload buffers support deferred GPU storage with packed texel and
   buffers.dispose();
   lifecycle.dispose();
 });
+
+test('Gaussian upload buffers adopt owned Cholesky uploads without cloning and validate mode/lengths', () => {
+  const fake = fakeContext(), lifecycle = new ContextLifecycle(fake.gl);
+  const quad = new GaussianUploadBuffers(fake.gl, lifecycle, 'quadratic');
+  assert.throws(() => quad.adoptOwnedCholesky(upload()), /require Cholesky conic encoding/);
+  quad.dispose();
+
+  const cholesky = new GaussianUploadBuffers(fake.gl, lifecycle, 'cholesky', 'cpu', false);
+  const owned = upload();
+  assert.throws(() => cholesky.adoptOwnedCholesky({
+    splatData: owned.splatData.subarray(0, 14),
+    originalIds: owned.originalIds,
+  }), /inconsistent lengths/);
+
+  cholesky.adoptOwnedCholesky(owned);
+  assert.equal(cholesky.recordCount, 3);
+  assert.equal(cholesky.resourceStats().cpuBytes, 216);
+  const texels = new Float32Array(3 * 16);
+  cholesky.copySplatTexels(texels);
+  assert.equal(texels[0], owned.splatData[0]);
+  cholesky.dispose();
+  lifecycle.dispose();
+});

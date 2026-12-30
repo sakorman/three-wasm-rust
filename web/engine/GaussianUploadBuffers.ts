@@ -153,7 +153,21 @@ export class GaussianUploadBuffers {
   /** Accept quadratic coefficients, then copy and encode for upload and context restoration. */
   update(upload: PackedGaussianRasterUpload): void {
     if (this.disposed || this.context.state === 'disposed') throw new Error('Gaussian upload buffers are disposed');
-    this.source = cloneUpload(upload, this.conicEncoding);
+    this.applySource(cloneUpload(upload, this.conicEncoding));
+  }
+
+  /** Adopt uniquely-owned, pre-validated Cholesky records for zero-copy retention and GPU upload. */
+  adoptOwnedCholesky(upload: PackedGaussianRasterUpload): void {
+    if (this.disposed || this.context.state === 'disposed') throw new Error('Gaussian upload buffers are disposed');
+    if (this.conicEncoding !== 'cholesky') throw new Error('Gaussian upload buffers require Cholesky conic encoding');
+    if (upload.splatData.length !== upload.originalIds.length * GAUSSIAN_RASTER_UPLOAD_STRIDE) {
+      throw new Error('Gaussian upload records have inconsistent lengths');
+    }
+    this.applySource(upload);
+  }
+
+  private applySource(source: PackedGaussianRasterUpload): void {
+    this.source = source;
     this.currentError = undefined;
     if (this.gpuStorage && this.context.ready) {
       try {

@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import * as THREE from 'three';
 import init from '../pkg/three_wasm_rust.js';
 import { gaussianPlyFixture, plyValue } from './fixtures/gaussian-ply.ts';
-import { composeThreeModelToPositiveZCamera, evaluateGaussianPlyShColors, GaussianPlyDecoder, modelCameraPositionFromThreeWorld, parseGaussianSplatPly, prepareGaussianPlyForThreeCamera, prepareGaussianRaster, transformGaussianPlyToCameraSpace } from '../web/engine/index.ts';
+import { composeThreeModelToPositiveZCamera, evaluateGaussianPlyShColors, GaussianPlyDecoder, GaussianPlyScene, modelCameraPositionFromThreeWorld, packGaussianRasterUpload, parseGaussianSplatPly, prepareGaussianPlyForThreeCamera, prepareGaussianRaster, transformGaussianPlyToCameraSpace } from '../web/engine/index.ts';
 
 await init({ module_or_path: await readFile(new URL('../pkg/three_wasm_rust_bg.wasm', import.meta.url)) });
 
@@ -396,4 +396,83 @@ test('PLY view preparation crosses SH evaluation chunk boundaries and preserves 
   const badSh = source.shCoefficients.length - 1;
   source.shCoefficients[badSh] = Infinity;
   assert.throws(() => prepareGaussianPlyForThreeCamera(options), new RegExp(`component ${badSh}\\b`));
+});
+
+test('GaussianPlyScene matches prepareGaussianPlyForThreeCamera + packGaussianRasterUpload across SH degrees and clip/tile modes', () => {
+  for (const shDegree of [0, 3] as const) {
+    const ply = gaussianPlyFixture(64, shDegree).buffer;
+    const source = new GaussianPlyDecoder().decode(ply);
+    const scene = new GaussianPlyScene(source.centers, source.covariances, source.opacities, source.shCoefficients, source.shDegree);
+    assert.equal(scene.splat_count(), source.opacities.length);
+    assert.equal(scene.sh_degree(), shDegree);
+
+    const modelToWorld = new Float32Array(new THREE.Matrix4().makeTranslation(0.2, -0.1, 0.05).elements);
+    const threeCameraWorldPosition = new Float32Array([0.1, 0.15, 4.5]);
+    const threeWorldToView = new Float32Array(new THREE.Matrix4().makeTranslation(0.1, 0.15, 4.5).invert().elements);
+    const camera = { focalX: 256, focalY: 256, principalX: 128, principalY: 96, near: 0.1, far: 25, width: 256, height: 192 };
+    const worldToCamera = composeThreeModelToPositiveZCamera(modelToWorld, threeWorldToView);
+    const modelCameraPos = modelCameraPositionFromThreeWorld(modelToWorld, threeCameraWorldPosition);
+
+    try {
+      for (const mode of [
+        { clipPlane: { normal: new Float32Array([0.15, -0.1, -1]), offset: -3.2 }, tileSize: 32 },
+        { clipPlane: undefined, tileSize: undefined },
+      ]) {
+        const expected = packGaussianRasterUpload(prepareGaussianPlyForThreeCamera({
+          source,
+          modelToWorld,
+          threeWorldToView,
+          threeCameraWorldPosition,
+          cutoff: 0.01,
+          camera,
+          filterVariance: 0.3,
+          ...(mode.clipPlane && { clipPlane: mode.clipPlane }),
+          ...(mode.tileSize !== undefined && { tileSize: mode.tileSize }),
+        }));
+
+        const quadView = scene.prepare_upload(
+          worldToCamera, modelCameraPos, 0.01,
+          camera.focalX, camera.focalY, camera.principalX, camera.principalY,
+          camera.near, camera.far, camera.width, camera.height, 0.3,
+          mode.clipPlane !== undefined, mode.clipPlane?.normal ?? new Float32Array(0), mode.clipPlane?.offset ?? 0,
+          mode.tileSize ?? 0,
+        );
+        const cholView = scene.prepare_cholesky_upload(
+          worldToCamera, modelCameraPos, 0.01,
+          camera.focalX, camera.focalY, camera.principalX, camera.principalY,
+          camera.near, camera.far, camera.width, camera.height, 0.3,
+          mode.clipPlane !== undefined, mode.clipPlane?.normal ?? new Float32Array(0), mode.clipPlane?.offset ?? 0,
+          mode.tileSize ?? 0,
+        );
+
+        try {
+          const quadSplat = quadView.take_splat_data();
+          const quadIds = quadView.take_original_ids();
+          const quadTiles = mode.tileSize !== undefined ? quadView.take_tiles_packed() : undefined;
+          assert.deepEqual(quadIds, expected.originalIds);
+          assert.equal(quadSplat.length, expected.splatData.length);
+          for (let i = 0; i < quadSplat.length; i++) assert.ok(Object.is(quadSplat[i], expected.splatData[i]));
+          if (expected.tiles) assert.deepEqual(quadTiles, expected.tiles.packed);
+          else assert.equal(quadTiles, undefined);
+
+          const cholSplat = cholView.take_splat_data();
+          const cholIds = cholView.take_original_ids();
+          assert.deepEqual(cholIds, expected.originalIds);
+          for (let r = 0; r < cholIds.length; r++) {
+            const off = r * 15;
+            const cxx = expected.splatData[off + 4], cxy = expected.splatData[off + 5], cyy = expected.splatData[off + 6];
+            const root = Math.sqrt(cxx);
+            assert.equal(cholSplat[off + 4], Math.fround(root));
+            assert.equal(cholSplat[off + 5], Math.fround(cxy / root));
+            assert.equal(cholSplat[off + 6], Math.fround(Math.sqrt((cxx * cyy - cxy * cxy) / cxx)));
+          }
+        } finally {
+          quadView.free();
+          cholView.free();
+        }
+      }
+    } finally {
+      scene.free();
+    }
+  }
 });

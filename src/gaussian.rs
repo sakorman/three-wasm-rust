@@ -276,6 +276,67 @@ pub fn gaussian_covariances_from_log_scales_rotations(
     Ok(result)
 }
 
+#[inline(always)]
+fn evaluate_sh_rgb(
+    center: &[f32; 3],
+    splat_coefficients: &[f32],
+    degree: u32,
+    camera_position: &[f32; 3],
+    index: usize,
+) -> Result<[f32; 3], String> {
+    if !center.iter().all(|value| value.is_finite()) {
+        return Err(format!("Gaussian SH center is non-finite at splat {index}"));
+    }
+    if degree == 0 {
+        let mut rgb = [0_f32; 3];
+        for (channel, &coefficient) in splat_coefficients[..3].iter().enumerate() {
+            if !coefficient.is_finite() {
+                return Err(format!(
+                    "Gaussian SH coefficient is non-finite at splat {index}"
+                ));
+            }
+            rgb[channel] = finite_f32(
+                (f64::from(coefficient) * SH_C0 + 0.5).max(0.),
+                "Gaussian SH color is outside the finite f32 range",
+            )?;
+        }
+        return Ok(rgb);
+    }
+    let coefficient_count = (degree as usize + 1).pow(2);
+    let basis = sh_basis(degree, center, camera_position, index)?;
+    let mut rgb = [0_f64; 3];
+    for (&basis_value, triple) in basis[..coefficient_count]
+        .iter()
+        .zip(splat_coefficients.as_chunks::<3>().0)
+    {
+        rgb[0] += f64::from(triple[0]) * basis_value;
+        rgb[1] += f64::from(triple[1]) * basis_value;
+        rgb[2] += f64::from(triple[2]) * basis_value;
+    }
+    if !rgb[0].is_finite() || !rgb[1].is_finite() || !rgb[2].is_finite() {
+        if splat_coefficients.iter().any(|value| !value.is_finite()) {
+            return Err(format!(
+                "Gaussian SH coefficient is non-finite at splat {index}"
+            ));
+        }
+        return Err("Gaussian SH color is outside the finite f32 range".into());
+    }
+    Ok([
+        finite_f32(
+            (rgb[0] + 0.5).max(0.),
+            "Gaussian SH color is outside the finite f32 range",
+        )?,
+        finite_f32(
+            (rgb[1] + 0.5).max(0.),
+            "Gaussian SH color is outside the finite f32 range",
+        )?,
+        finite_f32(
+            (rgb[2] + 0.5).max(0.),
+            "Gaussian SH color is outside the finite f32 range",
+        )?,
+    ])
+}
+
 /// Evaluate degree-zero through degree-three RGB spherical harmonics for trained Gaussians.
 ///
 /// `coefficients` is packed per splat as coefficient-major RGB triples: `[r0, g0, b0,
@@ -313,31 +374,6 @@ pub fn gaussian_sh_colors(
         return Err("Gaussian SH coefficient count does not match centers and degree".into());
     }
     let mut result = Vec::with_capacity(centers.len());
-    if degree == 0 {
-        for (index, (center, dc)) in centers
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .zip(coefficients.as_chunks::<3>().0)
-            .enumerate()
-        {
-            if !center.iter().all(|value| value.is_finite()) {
-                return Err(format!("Gaussian SH center is non-finite at splat {index}"));
-            }
-            for &coefficient in dc {
-                if !coefficient.is_finite() {
-                    return Err(format!(
-                        "Gaussian SH coefficient is non-finite at splat {index}"
-                    ));
-                }
-                result.push(finite_f32(
-                    (f64::from(coefficient) * SH_C0 + 0.5).max(0.),
-                    "Gaussian SH color is outside the finite f32 range",
-                )?);
-            }
-        }
-        return Ok(result);
-    }
     for (index, (center, splat_coefficients)) in centers
         .as_chunks::<3>()
         .0
@@ -345,33 +381,13 @@ pub fn gaussian_sh_colors(
         .zip(coefficients.chunks_exact(coefficient_count * 3))
         .enumerate()
     {
-        if !center.iter().all(|value| value.is_finite()) {
-            return Err(format!("Gaussian SH center is non-finite at splat {index}"));
-        }
-        let basis = sh_basis(degree, center, camera_position, index)?;
-        let mut rgb = [0_f64; 3];
-        for (&basis_value, triple) in basis[..coefficient_count]
-            .iter()
-            .zip(splat_coefficients.as_chunks::<3>().0)
-        {
-            rgb[0] += f64::from(triple[0]) * basis_value;
-            rgb[1] += f64::from(triple[1]) * basis_value;
-            rgb[2] += f64::from(triple[2]) * basis_value;
-        }
-        if !rgb[0].is_finite() || !rgb[1].is_finite() || !rgb[2].is_finite() {
-            if splat_coefficients.iter().any(|value| !value.is_finite()) {
-                return Err(format!(
-                    "Gaussian SH coefficient is non-finite at splat {index}"
-                ));
-            }
-            return Err("Gaussian SH color is outside the finite f32 range".into());
-        }
-        for color in rgb {
-            result.push(finite_f32(
-                (color + 0.5).max(0.),
-                "Gaussian SH color is outside the finite f32 range",
-            )?);
-        }
+        result.extend_from_slice(&evaluate_sh_rgb(
+            center,
+            splat_coefficients,
+            degree,
+            camera_position,
+            index,
+        )?);
     }
     Ok(result)
 }
@@ -1283,40 +1299,39 @@ fn tile_axis_range(
     Some((first.min(tile_count - 1), last.min(tile_count - 1)))
 }
 
-fn bin_tile_indices(
-    centers: &[f32],
-    half_extents: &[f32],
+#[derive(Default)]
+struct TileBinScratch {
+    bounds: Vec<[u32; 4]>,
+    counts: Vec<usize>,
+}
+
+fn bin_tile_bounds_with_scratch(
     count: usize,
     id_at: impl Fn(usize) -> u32,
+    box_at: impl Fn(usize, u32) -> ([f32; 2], [f32; 2]),
     width: f64,
     height: f64,
     tile_size: f64,
+    scratch: &mut TileBinScratch,
 ) -> Result<(usize, usize, Vec<u32>), String> {
     let (columns, rows) = tile_dimensions(width, height, tile_size)?;
     let tile_count = columns * rows;
     // Compact per-item tile bounds `[x0, y0, row_width, row_height]`; empty when `row_width == 0`.
-    let mut bounds = vec![[0_u32; 4]; count];
-    let mut counts = vec![0_usize; tile_count];
+    scratch.bounds.clear();
+    scratch.bounds.reserve(count);
+    scratch.counts.clear();
+    scratch.counts.resize(tile_count, 0);
     let mut reference_count = 0_usize;
-    for (item, bound) in bounds.iter_mut().enumerate() {
+    for item in 0..count {
         let id = id_at(item);
-        let offset = id as usize * 2;
-        let Some((x0, x1)) = tile_axis_range(
-            centers[offset],
-            half_extents[offset],
-            width,
-            tile_size,
-            columns,
-        ) else {
+        let (center, extent) = box_at(item, id);
+        let Some((x0, x1)) = tile_axis_range(center[0], extent[0], width, tile_size, columns)
+        else {
+            scratch.bounds.push([0; 4]);
             continue;
         };
-        let Some((y0, y1)) = tile_axis_range(
-            centers[offset + 1],
-            half_extents[offset + 1],
-            height,
-            tile_size,
-            rows,
-        ) else {
+        let Some((y0, y1)) = tile_axis_range(center[1], extent[1], height, tile_size, rows) else {
+            scratch.bounds.push([0; 4]);
             continue;
         };
         let row_width = x1 - x0 + 1;
@@ -1326,10 +1341,12 @@ fn bin_tile_indices(
             .checked_add(references)
             .filter(|&count| count <= MAX_TILE_REFERENCES)
             .ok_or("at most 4000000 Gaussian tile references are supported")?;
-        *bound = [x0 as u32, y0 as u32, row_width as u32, row_height as u32];
+        scratch
+            .bounds
+            .push([x0 as u32, y0 as u32, row_width as u32, row_height as u32]);
         let mut row_start = y0 * columns + x0;
         for _ in 0..row_height {
-            for count in &mut counts[row_start..row_start + row_width] {
+            for count in &mut scratch.counts[row_start..row_start + row_width] {
                 *count += 1;
             }
             row_start += columns;
@@ -1340,16 +1357,17 @@ fn bin_tile_indices(
         return Ok((columns, rows, result));
     }
     let (offsets, entries) = result.split_at_mut(tile_count + 1);
-    let mut cursors = counts;
     let mut start = 0;
-    for (tile, cursor) in cursors.iter_mut().enumerate() {
-        let count = *cursor;
-        *cursor = start;
+    for (tile, &count) in scratch.counts.iter().enumerate() {
         offsets[tile] = start as u32;
         start += count;
     }
+    let cursors = &mut scratch.counts;
+    for tile in 0..tile_count {
+        cursors[tile] = offsets[tile] as usize;
+    }
     offsets[tile_count] = reference_count as u32;
-    for (item, [x0, y0, row_width, row_height]) in bounds.into_iter().enumerate() {
+    for (item, &[x0, y0, row_width, row_height]) in scratch.bounds.iter().enumerate() {
         if row_width == 0 {
             continue;
         }
@@ -1365,6 +1383,43 @@ fn bin_tile_indices(
         }
     }
     Ok((columns, rows, result))
+}
+
+fn bin_tile_bounds(
+    count: usize,
+    id_at: impl Fn(usize) -> u32,
+    box_at: impl Fn(usize, u32) -> ([f32; 2], [f32; 2]),
+    width: f64,
+    height: f64,
+    tile_size: f64,
+) -> Result<(usize, usize, Vec<u32>), String> {
+    let mut scratch = TileBinScratch::default();
+    bin_tile_bounds_with_scratch(count, id_at, box_at, width, height, tile_size, &mut scratch)
+}
+
+fn bin_tile_indices(
+    centers: &[f32],
+    half_extents: &[f32],
+    count: usize,
+    id_at: impl Fn(usize) -> u32,
+    width: f64,
+    height: f64,
+    tile_size: f64,
+) -> Result<(usize, usize, Vec<u32>), String> {
+    bin_tile_bounds(
+        count,
+        id_at,
+        |_, id| {
+            let offset = id as usize * 2;
+            (
+                [centers[offset], centers[offset + 1]],
+                [half_extents[offset], half_extents[offset + 1]],
+            )
+        },
+        width,
+        height,
+        tile_size,
+    )
 }
 
 /// Bin screen-space Gaussian bounds into row-major tiles.
@@ -2311,6 +2366,481 @@ pub fn gaussian_prepare_ply_raster(
         clip_offset,
         tile_size,
     )
+}
+
+/// Fused packed upload returned by [`GaussianPlyScene::prepare_upload`].
+#[wasm_bindgen]
+pub struct GaussianPreparedUpload {
+    splat_data: Vec<f32>,
+    original_ids: Vec<u32>,
+    tiles_packed: Option<Vec<u32>>,
+    tile_columns: usize,
+    tile_rows: usize,
+}
+
+#[wasm_bindgen]
+impl GaussianPreparedUpload {
+    pub fn take_splat_data(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.splat_data)
+    }
+
+    pub fn take_original_ids(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.original_ids)
+    }
+
+    pub fn take_tiles_packed(&mut self) -> Option<Vec<u32>> {
+        self.tiles_packed.take()
+    }
+
+    pub fn tile_columns(&self) -> usize {
+        self.tile_columns
+    }
+
+    pub fn tile_rows(&self) -> usize {
+        self.tile_rows
+    }
+}
+
+/// WASM-resident trained PLY scene holding static model attributes across camera frames
+/// with reusable preparation scratch buffers.
+#[wasm_bindgen]
+pub struct GaussianPlyScene {
+    centers: Vec<[f32; 3]>,
+    covariances: Vec<[f32; 6]>,
+    opacities: Vec<f32>,
+    sh_coefficients: Vec<f32>,
+    sh_degree: u32,
+    cand_depths: Vec<f32>,
+    cand_orig_ids: Vec<u32>,
+    cand_records: Vec<[f32; 15]>,
+    indexed: Vec<u32>,
+    sort_scratch: DepthSortScratch,
+    tile_scratch: TileBinScratch,
+}
+
+#[inline(always)]
+fn conic_from_cov_2d(cov_2d: &[f32; 3], index: usize) -> Result<[f32; 3], String> {
+    let xx = f64::from(cov_2d[0]);
+    let xy = f64::from(cov_2d[1]);
+    let yy = f64::from(cov_2d[2]);
+    let det = xx * yy - xy * xy;
+    if !det.is_finite() || xx <= 0. || yy <= 0. || det <= 0. {
+        return Err(format!(
+            "Prepared Gaussian covariance is not positive definite at index {index}"
+        ));
+    }
+    let conic_xx = (yy / det) as f32;
+    let conic_xy = (-xy / det) as f32;
+    let conic_yy = (xx / det) as f32;
+    if !conic_xx.is_finite() || !conic_xy.is_finite() || !conic_yy.is_finite() {
+        return Err(format!("Gaussian conic exceeds f32 range at index {index}"));
+    }
+    if conic_xx <= 0.
+        || conic_yy <= 0.
+        || f64::from(conic_xx) * f64::from(conic_yy) - f64::from(conic_xy).powi(2) <= 0.
+    {
+        return Err(format!(
+            "Gaussian conic is not positive definite after f32 rounding at index {index}"
+        ));
+    }
+    Ok([conic_xx, conic_xy, conic_yy])
+}
+
+#[inline(always)]
+fn cholesky_from_conic(conic: [f32; 3]) -> [f32; 3] {
+    let xx = f64::from(conic[0]);
+    let xy = f64::from(conic[1]);
+    let yy = f64::from(conic[2]);
+    let root = xx.sqrt();
+    [
+        root as f32,
+        (xy / root) as f32,
+        ((xx * yy - xy * xy) / xx).sqrt() as f32,
+    ]
+}
+
+#[wasm_bindgen]
+impl GaussianPlyScene {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        centers: &[f32],
+        covariances: &[f32],
+        opacities: &[f32],
+        sh_coefficients: &[f32],
+        sh_degree: u32,
+    ) -> Result<GaussianPlyScene, String> {
+        if sh_degree > 3 {
+            return Err("Gaussian SH degree must be between 0 and 3".into());
+        }
+        if !centers.len().is_multiple_of(3)
+            || covariances.len() != centers.len() / 3 * 6
+            || opacities.len() != centers.len() / 3
+            || opacities.len() > MAX_SPLATS
+        {
+            return Err("expected xyz centers, six covariance values and one opacity per splat, at most 1000000 splats".into());
+        }
+        let coef_count = (sh_degree as usize + 1).pow(2);
+        let expected_sh = centers
+            .len()
+            .checked_mul(coef_count)
+            .ok_or("Gaussian SH coefficient count overflows")?;
+        if sh_coefficients.len() != expected_sh {
+            return Err("Gaussian SH coefficient count does not match centers and degree".into());
+        }
+        if opacities
+            .iter()
+            .any(|&value| !value.is_finite() || !(0. ..=1.).contains(&value))
+        {
+            return Err("Gaussian opacities must be finite values in [0, 1]".into());
+        }
+        let center_chunks = centers.as_chunks::<3>().0;
+        let cov_chunks = covariances.as_chunks::<6>().0;
+        for (index, (center, covariance)) in center_chunks.iter().zip(cov_chunks).enumerate() {
+            if !center.iter().all(|value| value.is_finite()) || !valid_camera_covariance(covariance)
+            {
+                return Err(format!(
+                    "invalid Gaussian center or covariance at splat {index}"
+                ));
+            }
+        }
+        Ok(Self {
+            centers: center_chunks.to_vec(),
+            covariances: cov_chunks.to_vec(),
+            opacities: opacities.to_vec(),
+            sh_coefficients: sh_coefficients.to_vec(),
+            sh_degree,
+            cand_depths: Vec::new(),
+            cand_orig_ids: Vec::new(),
+            cand_records: Vec::new(),
+            indexed: Vec::new(),
+            sort_scratch: DepthSortScratch::default(),
+            tile_scratch: TileBinScratch::default(),
+        })
+    }
+
+    pub fn splat_count(&self) -> usize {
+        self.opacities.len()
+    }
+
+    pub fn sh_degree(&self) -> u32 {
+        self.sh_degree
+    }
+
+    /// Transform, cull, project, filter, clip, evaluate SH sequentially, depth-sort,
+    /// pack `15×f32` quadratic GPU upload records and optionally bin tiles in a single WASM call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_upload(
+        &mut self,
+        world_to_camera: &[f32],
+        model_camera_position: &[f32],
+        cutoff: f32,
+        focal_x: f32,
+        focal_y: f32,
+        principal_x: f32,
+        principal_y: f32,
+        near: f32,
+        far: f32,
+        width: f64,
+        height: f64,
+        filter_variance: f32,
+        has_clip_plane: bool,
+        clip_normal: &[f32],
+        clip_offset: f32,
+        tile_size: f64,
+    ) -> Result<GaussianPreparedUpload, String> {
+        self.prepare_upload_with_encoding(
+            world_to_camera,
+            model_camera_position,
+            cutoff,
+            focal_x,
+            focal_y,
+            principal_x,
+            principal_y,
+            near,
+            far,
+            width,
+            height,
+            filter_variance,
+            has_clip_plane,
+            clip_normal,
+            clip_offset,
+            tile_size,
+            false,
+        )
+    }
+
+    /// Same single-pass preparation as [`Self::prepare_upload`], encoding Cholesky conic
+    /// factors `[sqrt(cxx), cxy/sqrt(cxx), sqrt((cxx*cyy - cxy^2)/cxx)]` directly in WASM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_cholesky_upload(
+        &mut self,
+        world_to_camera: &[f32],
+        model_camera_position: &[f32],
+        cutoff: f32,
+        focal_x: f32,
+        focal_y: f32,
+        principal_x: f32,
+        principal_y: f32,
+        near: f32,
+        far: f32,
+        width: f64,
+        height: f64,
+        filter_variance: f32,
+        has_clip_plane: bool,
+        clip_normal: &[f32],
+        clip_offset: f32,
+        tile_size: f64,
+    ) -> Result<GaussianPreparedUpload, String> {
+        self.prepare_upload_with_encoding(
+            world_to_camera,
+            model_camera_position,
+            cutoff,
+            focal_x,
+            focal_y,
+            principal_x,
+            principal_y,
+            near,
+            far,
+            width,
+            height,
+            filter_variance,
+            has_clip_plane,
+            clip_normal,
+            clip_offset,
+            tile_size,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_upload_with_encoding(
+        &mut self,
+        world_to_camera: &[f32],
+        model_camera_position: &[f32],
+        cutoff: f32,
+        focal_x: f32,
+        focal_y: f32,
+        principal_x: f32,
+        principal_y: f32,
+        near: f32,
+        far: f32,
+        width: f64,
+        height: f64,
+        filter_variance: f32,
+        has_clip_plane: bool,
+        clip_normal: &[f32],
+        clip_offset: f32,
+        tile_size: f64,
+        encode_cholesky: bool,
+    ) -> Result<GaussianPreparedUpload, String> {
+        const STRIDE: usize = 15;
+        let matrix = affine_camera_matrix(world_to_camera, "world-to-camera")?;
+        let (linear, translation) = affine_linear_translation(matrix);
+        let camera_position: &[f32; 3] = model_camera_position
+            .try_into()
+            .map_err(|_| "Gaussian SH camera position must contain three values")?;
+        if !camera_position.iter().all(|value| value.is_finite()) {
+            return Err("Gaussian SH camera position must be finite".into());
+        }
+        if tile_size != 0. {
+            tile_dimensions(width, height, tile_size)?;
+        }
+        if !cutoff.is_finite() || cutoff <= 0. || cutoff > 1. {
+            return Err("Gaussian cutoff must be finite and in (0, 1]".into());
+        }
+        if !valid_depth_clip_range(near, far) {
+            return Err(
+                "expected finite near > 0 and far >= near for Gaussian depth clipping".into(),
+            );
+        }
+        if [focal_x, focal_y, principal_x, principal_y]
+            .iter()
+            .any(|value| !value.is_finite())
+            || focal_x <= 0.
+            || focal_y <= 0.
+        {
+            return Err("camera intrinsics must be finite with positive focal lengths".into());
+        }
+        if !filter_variance.is_finite() || filter_variance < 0. {
+            return Err("Gaussian filter variance must be finite and nonnegative".into());
+        }
+        if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
+            return Err("Gaussian viewport dimensions must be finite and positive".into());
+        }
+        let clip_plane = if has_clip_plane {
+            Some(validate_clip_plane(clip_normal, clip_offset)?)
+        } else {
+            None
+        };
+
+        let sh_stride = (self.sh_degree as usize + 1).pow(2) * 3;
+        let near_f64 = f64::from(near);
+        let far_f64 = f64::from(far);
+        let fx = f64::from(focal_x);
+        let fy = f64::from(focal_y);
+        let px = f64::from(principal_x);
+        let py = f64::from(principal_y);
+        let variance = f64::from(filter_variance);
+
+        self.cand_depths.clear();
+        self.cand_orig_ids.clear();
+        self.cand_records.clear();
+
+        for (index, ((center, covariance), &opacity)) in self
+            .centers
+            .iter()
+            .zip(&self.covariances)
+            .zip(&self.opacities)
+            .enumerate()
+        {
+            if opacity < cutoff {
+                continue;
+            }
+            let transformed =
+                transform_one_splat_camera_space(center, covariance, &linear, &translation, index)?;
+            if transformed[2] <= 0. {
+                continue;
+            }
+            let depth = f64::from(transformed[2]);
+            let radius = depth_support_radius(transformed[8], opacity, cutoff);
+            let lower = add_outward(depth, -radius, false);
+            let upper = add_outward(depth, radius, true);
+            if lower > far_f64 || upper < near_f64 {
+                continue;
+            }
+            let center_cam = [transformed[0], transformed[1], transformed[2]];
+            let cov_cam = [
+                transformed[3],
+                transformed[4],
+                transformed[5],
+                transformed[6],
+                transformed[7],
+                transformed[8],
+            ];
+            let projected = project_one_splat(&center_cam, &cov_cam, fx, fy, px, py, index)?;
+            let filtered = filter_one_screen_covariance(
+                &[projected[3], projected[4], projected[5]],
+                opacity,
+                filter_variance,
+                variance,
+                index,
+            )?;
+            let cov_2d = [filtered[0], filtered[1], filtered[2]];
+            let filtered_opacity = filtered[3];
+            let bounds = bounds_for_one_splat(&cov_2d, filtered_opacity, cutoff);
+            if !viewport_contains_splat(
+                projected[0],
+                projected[1],
+                bounds[0],
+                bounds[1],
+                width,
+                height,
+            ) {
+                continue;
+            }
+            let vis_hint = self.cand_orig_ids.len();
+            let conic = conic_from_cov_2d(&cov_2d, vis_hint)?;
+            let encoded_conic = if encode_cholesky {
+                cholesky_from_conic(conic)
+            } else {
+                conic
+            };
+            let (clip_x, clip_y, clip_z, clip_enabled) = if let Some((normal, offset)) = &clip_plane
+            {
+                let coeffs = clip_coefficients_from_screen_covariance(
+                    &center_cam,
+                    &cov_cam,
+                    &cov_2d,
+                    fx,
+                    fy,
+                    normal,
+                    *offset,
+                    vis_hint,
+                )?;
+                (coeffs[0], coeffs[1], coeffs[2], 1.0_f32)
+            } else {
+                (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)
+            };
+            let sh_start = index * sh_stride;
+            let rgb = evaluate_sh_rgb(
+                center,
+                &self.sh_coefficients[sh_start..sh_start + sh_stride],
+                self.sh_degree,
+                camera_position,
+                vis_hint,
+            )?;
+            self.cand_depths.push(projected[2]);
+            self.cand_orig_ids.push(index as u32);
+            self.cand_records.push([
+                projected[0],
+                projected[1],
+                bounds[0],
+                bounds[1],
+                encoded_conic[0],
+                encoded_conic[1],
+                encoded_conic[2],
+                filtered_opacity,
+                clip_x,
+                clip_y,
+                clip_z,
+                clip_enabled,
+                rgb[0],
+                rgb[1],
+                rgb[2],
+            ]);
+        }
+
+        let out_count = self.cand_depths.len();
+        self.indexed.clear();
+        self.indexed.extend(0..out_count as u32);
+        let use_scratch = stable_descending_depth_order_in_place(
+            &self.cand_depths,
+            &mut self.indexed,
+            &mut self.sort_scratch,
+        );
+        let sorted_positions = if use_scratch {
+            &self.sort_scratch.ids[..out_count]
+        } else {
+            &self.indexed[..out_count]
+        };
+
+        let mut splat_data = Vec::with_capacity(out_count * STRIDE);
+        let mut original_ids = Vec::with_capacity(out_count);
+        for &pos in sorted_positions {
+            let pos = pos as usize;
+            original_ids.push(self.cand_orig_ids[pos]);
+            splat_data.extend_from_slice(&self.cand_records[pos]);
+        }
+
+        let (tile_columns, tile_rows, tiles_packed) = if tile_size != 0. {
+            let (columns, rows, packed) = bin_tile_bounds_with_scratch(
+                out_count,
+                |index| index as u32,
+                |index, _| {
+                    let rec = index * STRIDE;
+                    (
+                        [splat_data[rec], splat_data[rec + 1]],
+                        [splat_data[rec + 2], splat_data[rec + 3]],
+                    )
+                },
+                width,
+                height,
+                tile_size,
+                &mut self.tile_scratch,
+            )?;
+            (columns, rows, Some(packed))
+        } else {
+            (0, 0, None)
+        };
+
+        Ok(GaussianPreparedUpload {
+            splat_data,
+            original_ids,
+            tiles_packed,
+            tile_columns,
+            tile_rows,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -3847,5 +4377,221 @@ mod tests {
             .flat_map(|id| expected_clips[id * 3..id * 3 + 3].iter().copied())
             .collect();
         assert_eq!(prepared.clip_coefficients.unwrap(), reordered_clips);
+    }
+
+    #[test]
+    fn ply_scene_prepare_upload_and_cholesky_match_stage_pipeline_and_reuse_scratch() {
+        assert!(GaussianPlyScene::new(
+            &[0., 0., 2.],
+            &[1., 0., 0., 1., 0., 1.],
+            &[0.5],
+            &[0.; 3],
+            4
+        )
+        .is_err());
+        assert!(GaussianPlyScene::new(
+            &[0., f32::NAN, 2.],
+            &[1., 0., 0., 1., 0., 1.],
+            &[0.5],
+            &[0.; 3],
+            0
+        )
+        .is_err());
+        assert!(GaussianPlyScene::new(
+            &[0., 0., 2.],
+            &[-1., 0., 0., 1., 0., 1.],
+            &[0.5],
+            &[0.; 3],
+            0
+        )
+        .is_err());
+
+        for sh_degree in [0_u32, 3_u32] {
+            let splat_count = 6usize;
+            let sh_stride = (sh_degree as usize + 1).pow(2) * 3;
+            let centers = [
+                0.1, -0.1, 3.0, // visible, mid depth
+                -0.2, 0.2, 4.5, // visible, deepest
+                0.0, 0.0, 2.5, // culled by opacity
+                0.0, 0.0, -1.0, // behind camera
+                100.0, 0.0, 3.0, // outside viewport
+                0.05, 0.15, 3.0, // depth-tied with splat 0
+            ];
+            let covs = [
+                0.02, 0.002, 0.0, 0.03, 0.001, 0.025, 0.015, -0.001, 0.002, 0.02, 0.0, 0.03, 0.01,
+                0.0, 0.0, 0.01, 0.0, 0.01, 0.01, 0.0, 0.0, 0.01, 0.0, 0.01, 0.01, 0.0, 0.0, 0.01,
+                0.0, 0.01, 0.018, 0.003, -0.001, 0.022, 0.001, 0.019,
+            ];
+            let opacities = [0.7, 0.85, 0.002, 0.8, 0.9, 0.65];
+            let sh: Vec<f32> = (0..splat_count * sh_stride)
+                .map(|i| ((i % 13) as f32 - 6.0) * 0.05)
+                .collect();
+
+            let mut scene =
+                GaussianPlyScene::new(&centers, &covs, &opacities, &sh, sh_degree).unwrap();
+            assert_eq!(scene.splat_count(), splat_count);
+            assert_eq!(scene.sh_degree(), sh_degree);
+
+            let configs = [
+                (
+                    IDENTITY,
+                    [0.0_f32, 0.0, -1.0],
+                    true,
+                    &[0.1_f32, -0.2, 1.0][..],
+                    -3.2_f32,
+                    64.0_f64,
+                ),
+                (
+                    [
+                        1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0.1, 0., 0.2, 1.,
+                    ],
+                    [-0.1, 0.0, -1.2],
+                    false,
+                    &[][..],
+                    0.0,
+                    0.0,
+                ),
+                (
+                    IDENTITY,
+                    [0.0, 0.0, -1.0],
+                    true,
+                    &[0.1_f32, -0.2, 1.0][..],
+                    -3.2_f32,
+                    32.0_f64,
+                ),
+            ];
+
+            for (world_to_camera, cam_pos, has_clip, clip_normal, clip_offset, tile_size) in configs
+            {
+                let mut quad = scene
+                    .prepare_upload(
+                        &world_to_camera,
+                        &cam_pos,
+                        0.01,
+                        200.,
+                        200.,
+                        100.,
+                        100.,
+                        0.1,
+                        20.,
+                        200.,
+                        200.,
+                        0.3,
+                        has_clip,
+                        clip_normal,
+                        clip_offset,
+                        tile_size,
+                    )
+                    .unwrap();
+                let mut chol = scene
+                    .prepare_cholesky_upload(
+                        &world_to_camera,
+                        &cam_pos,
+                        0.01,
+                        200.,
+                        200.,
+                        100.,
+                        100.,
+                        0.1,
+                        20.,
+                        200.,
+                        200.,
+                        0.3,
+                        has_clip,
+                        clip_normal,
+                        clip_offset,
+                        tile_size,
+                    )
+                    .unwrap();
+                let mut expected = gaussian_prepare_ply_raster(
+                    &centers,
+                    &covs,
+                    &opacities,
+                    &world_to_camera,
+                    0.01,
+                    200.,
+                    200.,
+                    100.,
+                    100.,
+                    0.1,
+                    20.,
+                    200.,
+                    200.,
+                    0.3,
+                    has_clip,
+                    clip_normal,
+                    clip_offset,
+                    tile_size,
+                )
+                .unwrap();
+
+                let exp_ids = expected.take_original_ids();
+                let exp_centers = expected.take_screen_centers();
+                let exp_covs = expected.take_screen_covariances();
+                let exp_ops = expected.take_opacities();
+                let exp_extents = expected.take_half_extents();
+                let exp_clips = expected.take_clip_coefficients();
+                let exp_tiles = expected.take_tiles_packed();
+
+                let quad_ids = quad.take_original_ids();
+                let quad_splat = quad.take_splat_data();
+                let quad_tiles = quad.take_tiles_packed();
+                let chol_ids = chol.take_original_ids();
+                let chol_splat = chol.take_splat_data();
+                let chol_tiles = chol.take_tiles_packed();
+
+                assert_eq!(quad_ids, exp_ids);
+                assert_eq!(chol_ids, exp_ids);
+                assert_eq!(quad.tile_columns(), expected.tile_columns());
+                assert_eq!(quad.tile_rows(), expected.tile_rows());
+                assert_eq!(quad_tiles, exp_tiles);
+                assert_eq!(chol_tiles, exp_tiles);
+
+                let ret_centers: Vec<f32> = exp_ids
+                    .iter()
+                    .flat_map(|&id| {
+                        centers[id as usize * 3..id as usize * 3 + 3]
+                            .iter()
+                            .copied()
+                    })
+                    .collect();
+                let ret_sh: Vec<f32> = exp_ids
+                    .iter()
+                    .flat_map(|&id| {
+                        sh[id as usize * sh_stride..id as usize * sh_stride + sh_stride]
+                            .iter()
+                            .copied()
+                    })
+                    .collect();
+                let exp_colors =
+                    gaussian_sh_colors(&ret_centers, &ret_sh, sh_degree, &cam_pos).unwrap();
+
+                for (i, qrec) in quad_splat.as_chunks::<15>().0.iter().enumerate() {
+                    let conic = conic_from_cov_2d(
+                        &[exp_covs[i * 3], exp_covs[i * 3 + 1], exp_covs[i * 3 + 2]],
+                        i,
+                    )
+                    .unwrap();
+                    assert_eq!(qrec[0], exp_centers[i * 2]);
+                    assert_eq!(qrec[1], exp_centers[i * 2 + 1]);
+                    assert_eq!(qrec[2], exp_extents[i * 2]);
+                    assert_eq!(qrec[3], exp_extents[i * 2 + 1]);
+                    assert_eq!(qrec[4..7], conic);
+                    assert_eq!(qrec[7], exp_ops[i]);
+                    if let Some(clips) = &exp_clips {
+                        assert_eq!(qrec[8..11], clips[i * 3..i * 3 + 3]);
+                        assert_eq!(qrec[11], 1.0);
+                    } else {
+                        assert_eq!(qrec[8..12], [0., 0., 0., 0.]);
+                    }
+                    assert_eq!(qrec[12..15], exp_colors[i * 3..i * 3 + 3]);
+
+                    let crec = &chol_splat[i * 15..i * 15 + 15];
+                    assert_eq!(crec[..4], qrec[..4]);
+                    assert_eq!(crec[4..7], cholesky_from_conic(conic));
+                    assert_eq!(crec[7..15], qrec[7..15]);
+                }
+            }
+        }
     }
 }

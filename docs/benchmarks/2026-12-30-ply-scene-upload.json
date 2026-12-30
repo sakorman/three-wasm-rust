@@ -1,0 +1,74 @@
+{
+  "baselineCommit": "8fd4119fdd09278d9813de45b3a77fa875c08f90",
+  "baselineWasmSha256": "8f054fb4a2770fdb942624d6c65abf125ac07195c18abbb6eb10fd7d4e2a927c",
+  "currentWasmSha256": "6e011b1ac53b869508af42b5382aab273557e25a6fd844a619f3b080e9774870",
+  "node": "v20.20.2",
+  "platform": "darwin",
+  "arch": "arm64",
+  "cpu": "Apple M5",
+  "warmup": 3,
+  "rounds": 11,
+  "scope": "Moving-camera CPU view preparation + 15xf32 upload packing + tile binning + Cholesky buffer staging (512x320, 32px tiles, half-space clip, stubbed GL). Compares 8fd4119 prepareGaussianPlyForThreeCamera + packGaussianRasterUpload + GaussianUploadBuffers.update against WASM-resident GaussianPlyScene.prepare_cholesky_upload + GaussianUploadBuffers.adoptOwnedCholesky.",
+  "results": [
+    {
+      "count": 100000,
+      "shDegree": 3,
+      "retained": 90000,
+      "tileReferences": 143308,
+      "identicalBytes": true,
+      "sceneInitMs": 4.762,
+      "baselineMedianMs": 30.604,
+      "currentMedianMs": 16.469,
+      "speedupRatio": 1.86,
+      "reductionPct": -46.2,
+      "baselineIqrMs": [
+        30.26,
+        32.08
+      ],
+      "currentIqrMs": [
+        15.97,
+        16.7
+      ]
+    },
+    {
+      "count": 500000,
+      "shDegree": 0,
+      "retained": 450000,
+      "tileReferences": 716443,
+      "identicalBytes": true,
+      "sceneInitMs": 2.811,
+      "baselineMedianMs": 111.667,
+      "currentMedianMs": 90.892,
+      "speedupRatio": 1.23,
+      "reductionPct": -18.6,
+      "baselineIqrMs": [
+        110.3,
+        133.98
+      ],
+      "currentIqrMs": [
+        88.82,
+        98.34
+      ]
+    },
+    {
+      "count": 500000,
+      "shDegree": 3,
+      "retained": 450000,
+      "tileReferences": 716443,
+      "identicalBytes": true,
+      "sceneInitMs": 19.925,
+      "baselineMedianMs": 181.319,
+      "currentMedianMs": 101.603,
+      "speedupRatio": 1.78,
+      "reductionPct": -44,
+      "baselineIqrMs": [
+        173.2,
+        185.52
+      ],
+      "currentIqrMs": [
+        99.65,
+        106.35
+      ]
+    }
+  ]
+}

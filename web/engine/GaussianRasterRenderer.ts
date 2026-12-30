@@ -222,13 +222,22 @@ export class GaussianRasterRenderer {
   }
 
   update(upload: PackedGaussianRasterUpload): void {
+    this.updateWith(() => this.uploads.update(upload));
+  }
+
+  /** Adopt uniquely-owned Cholesky records validated in WASM without cloning or re-checking in JS. */
+  updateOwnedCholesky(upload: PackedGaussianRasterUpload): void {
+    this.updateWith(() => this.uploads.adoptOwnedCholesky(upload));
+  }
+
+  private updateWith(apply: () => void): void {
     if (this.disposed) throw new Error('Gaussian raster renderer is disposed');
     if (this.tileSubmission === 'gpu-indirect') {
-      this.uploads.update(upload);
+      apply();
       if (this.context.ready) this.syncIndirectResources();
       return;
     }
-    this.withUploadVao(() => this.uploads.update(upload));
+    this.withUploadVao(apply);
   }
 
   /** Release the active Gaussian view while retaining the renderer program and VAO for reuse. */

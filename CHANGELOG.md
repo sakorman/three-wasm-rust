@@ -2,6 +2,18 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2026-12-30 · 新增 WASM 驻留场景 `GaussianPlyScene` 与顺序 SH 单遍直采上传
+
+- `src/gaussian.rs` 抽取 `evaluate_sh_rgb`、`conic_from_cov_2d`、`cholesky_from_conic` 与 `bin_tile_bounds_with_scratch`（复用 `TileBinScratch`），新增并经 `web/engine/index.ts` 导出 `GaussianPlyScene` 与 `GaussianPreparedUpload`，消除原每帧通过 `prepareGaussianPlyForThreeCamera` 将静态 PLY 属性与 SH 系数反复跨 JS/WASM 边界拷贝、分块回传 JS 再二次打包上传的开销：
+  - `GaussianPlyScene::new` 一次性校验并驻留静态 `centers`、`covariances`、`opacities`、`sh_coefficients` 与 `sh_degree`；`prepare_upload`（二次型圆锥）与 `prepare_cholesky_upload`（直出 Cholesky 圆锥因子）在单遍顺序遍历中完成 `opacity < cutoff` 跳过、相机空间变换、支持深度裁剪、投影与低通滤波、视口剔除、半空间裁切系数、`conic` 计算与按源序顺序读取的 SH 求值，写入可复用 `cand_records` 后统一做基数深度排序、重排写入与瓦片分箱，避免深度排序后随机下标跳跃读取 SH 表导致的缓存抖动。
+- `web/engine/GaussianUploadBuffers.ts`、`web/engine/GaussianRasterRenderer.ts` 与 `web/engine/GaussianPlyRenderer.ts` 联动升级：`GaussianPlyRenderer` 改由 `GaussianPlyScene::prepare_cholesky_upload` 生成独占输出并经 `GaussianRasterRenderer::updateOwnedCholesky` / `GaussianUploadBuffers::adoptOwnedCholesky` 零克隆接管（保留上下文恢复副本），公开 `GaussianUploadBuffers.update` 对外部输入仍保持完整校验与克隆语义。
+- Apple M5、Node v20.20.2、`arm64`、3 轮预热与 11 轮交替采样（[移动视角 PLY 驻留场景与直采上传对照](docs/benchmarks/2026-12-30-ply-scene-upload.json)，对比基线 `8fd4119` `prepareGaussianPlyForThreeCamera + packGaussianRasterUpload + GaussianUploadBuffers.update`，`512×320`、`32px` 瓦片、半空间裁切、桩 WebGL 上下文，且二次型与 Cholesky 输出 `identicalBytes: true` 逐字节一致）：
+  - `100,000` SH3（保留 `90,000`、`143,308` 条瓦片引用）：基线中位数 `30.604 ms` 降至 `16.469 ms`（`-46.2%`、约 `1.86×`，IQR `[30.26, 32.08]` vs `[15.97, 16.70]`，`sceneInitMs = 4.762 ms`）。
+  - `500,000` SH0（保留 `450,000`、`716,443` 条瓦片引用）：基线中位数 `111.667 ms` 降至 `90.892 ms`（`-18.6%`、约 `1.23×`，IQR `[110.30, 133.98]` vs `[88.82, 98.34]`，`sceneInitMs = 2.811 ms`）。
+  - `500,000` SH3（保留 `450,000`、`716,443` 条瓦片引用）：基线中位数 `181.319 ms` 降至 `101.603 ms`（`-44.0%`、约 `1.78×`，IQR `[173.20, 185.52]` vs `[99.65, 106.35]`，`sceneInitMs = 19.925 ms`）。
+- Rust 106 项单元测试（含 `GaussianPlyScene` 二次型/Cholesky 差分与 scratch 复用）、`cargo fmt --check`、原生与 WASM Clippy、Node 151 项集成测试（含 `GaussianPlyScene` 全流程差分与 `adoptOwnedCholesky` 校验）、24 项 Gaussian PLY / 光栅 / `demo` Chromium 浏览器测试（含逐视角缓存复用、上下文恢复、GPU 间接绘制与 SH0–SH3 穿心回归，其余无关浏览器用例未重复运行）、TypeScript strict、WASM 发行构建与 Vite 生产构建通过。已知限制：`GaussianPlyScene` 在 WASM 线性内存中保留静态模型与可复用工作区直至 `clear()` / `dispose()` / `.free()` 释放；`adoptOwnedCholesky` 仅接收 Rust 已校验的独占 Cholesky 输出。
+- 驻留场景属性缓冲与顺序评估思路参考 [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) 与 [PlayCanvas SuperSplat](https://github.com/playcanvas/supersplat) 的静态场景常驻模型；未引入外部代码，基准均为本机 Node + stub GL 实测。
+
 ## 2026-12-29 · 新增两级场景 BVH（`SceneBvh`）与引擎坐标拾取映射（`Engine.pick`）
 
 - `src/bounds.rs` 抽取 `ray_interval_f64`，`src/ray.rs` 复用 `build_bvh_node` 与抽取后的 `refit_bvh_nodes` 实现并经 `web/engine/index.ts` 导出 `SceneBvh`：
