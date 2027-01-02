@@ -2,6 +2,19 @@
 
 按日期倒序记录功能、修复与验证结果。详细测试范围见 [测试说明](docs/verification.md)。
 
+## 2027-01-02 · 优化 `GaussianPlyScene` WASM 热路径栈帧、冷错误分支与逆协方差复用
+
+- `src/gaussian.rs` 消除 `GaussianPlyScene::prepare_upload_with_encoding` 在 WASM 单遍热循环中的影子栈溢出、冷路径 `String` 析构守卫与重复浮点运算：
+  - 新增零堆分配 `Copy` 错误描述 `SplatErr` 与 `finite_f32_err`（通过 `#[cold] #[inline(never)] SplatErr::into_string` 仅在出错边界生成文本），将 `transform_one_splat_camera_space`、`project_one_splat`、`filter_one_screen_covariance`、`clip_coefficients_from_screen_covariance`、`sh_basis`、`evaluate_sh_rgb` 与 `fill_ply_candidates` 热循环改为无析构落盘路径，保证所有错误消息与原有格式逐字一致。
+  - 将高阶球谐求值拆为独立 `#[inline(never)] evaluate_sh_rgb_higher`，避免 `[f64; 16]` 基函数栈帧驻留外层准备循环；通过 `conic_and_inverse_from_cov_2d` 同步导出双精度 `inverse` 并由 `clip_coefficients_from_inverse` 直接复用，消除每高斯重复 `det` 与三次除法；在 `fill_ply_candidates` 预检相机深度 `z_cam <= 0`（对背面样本跳过完整 `3×3` 协方差变换），并将排序后 `splat_data` 聚集改为定长 `as_chunks_mut::<15>` 分块直写。
+- Apple M5、Node v20.20.2、`arm64`、3 轮预热与 11 轮交替采样（[WASM 热路径优化前后对照](docs/benchmarks/2027-01-02-ply-scene-hotpath.json)，对比基线 `604b5b2` `GaussianPlyScene.prepare_cholesky_upload + take_*`，`512×320`、`32px` 瓦片、半空间裁切，全部 4 组用例 `identicalBytes: true`）：
+  - `100,000` SH3（`behind 0%`、保留 `90,000`、`143,308` 条瓦片引用）：`23.311 ms -> 14.625 ms`（`-37.3%`、约 `1.59×`，IQR `[22.79, 23.99]` vs `[13.95, 14.86]`）。
+  - `500,000` SH0（`behind 0%`、保留 `450,000`、`716,443` 条瓦片引用）：`135.080 ms -> 84.506 ms`（`-37.4%`、约 `1.60×`，IQR `[120.57, 153.39]` vs `[69.72, 87.63]`）。
+  - `500,000` SH3（`behind 0%`、保留 `450,000`、`716,443` 条瓦片引用）：`94.724 ms -> 54.963 ms`（`-42.0%`、约 `1.72×`，IQR `[91.88, 99.52]` vs `[53.44, 55.15]`）。
+  - `500,000` SH3（`behind 50%`、保留 `225,000`、`358,170` 条瓦片引用）：`48.360 ms -> 26.813 ms`（`-44.6%`、约 `1.80×`，IQR `[48.11, 49.48]` vs `[26.44, 27.72]`）。
+- `cargo fmt --check`、原生与 `wasm32` Clippy、Rust 106 项单元测试（含 `SplatErr` SH 重合错误验证）、`npm run build`（WASM 发行构建、TypeScript strict、Vite 生产构建）、Node 151 项集成测试与 26 项 Gaussian PLY / 光栅 / 滤波裁切 / `demo` Chromium 浏览器测试（其中 `gaussian-filtered-clip (full)` 首轮随长跑遇宿主机休眠超时，单独重跑 `2/2` 通过 `4.0s` / `24.2s`；其余无关浏览器用例未重复运行）通过。已知限制：`z_cam <= 0` 预检跳过相机后方高斯的 `3×3` 协方差变换溢出与正定性复检（构造期已校验模型协方差有限正定，有效样本仍执行完整变换校验）。
+- WASM 投影与背面提前剔除及栈优化参考 [mkkellogg/GaussianSplats3D](https://github.com/mkkellogg/GaussianSplats3D) 与 [BladeTransformerLLC/gauzilla](https://github.com/BladeTransformerLLC/gauzilla) 的 CPU/WASM 预剔除实践；未引入外部代码，基准均为本机 Node 实测。
+
 ## 2026-12-30 · 新增 WASM 驻留场景 `GaussianPlyScene` 与顺序 SH 单遍直采上传
 
 - `src/gaussian.rs` 抽取 `evaluate_sh_rgb`、`conic_from_cov_2d`、`cholesky_from_conic` 与 `bin_tile_bounds_with_scratch`（复用 `TileBinScratch`），新增并经 `web/engine/index.ts` 导出 `GaussianPlyScene` 与 `GaussianPreparedUpload`，消除原每帧通过 `prepareGaussianPlyForThreeCamera` 将静态 PLY 属性与 SH 系数反复跨 JS/WASM 边界拷贝、分块回传 JS 再二次打包上传的开销：

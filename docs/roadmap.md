@@ -86,7 +86,7 @@
 - 高斯绘制按设备视口上限预检，超限 PLY 参数不替换缓存和上传数据；上下文恢复刷新上限，正常帧复用查询结果。
 - 索引三角形 8 桶 SAH `TriangleBvh`（单射线/批量最近命中及 `update_positions` O(N) refit），对齐线性 `ray_triangle_hits` 水位线求交结果并在 9.8k–51.2k 三角网格上实现两至三位数查询加速。
 - 两级场景 BVH（`SceneBvh`，SAH TLAS + 共享 `TriangleBvh` BLAS，`f64` 世界到局部射线变换与 O(N) `refit`）及 `Engine.pick` 对象/几何/材质拾取映射。
-- WASM 驻留 PLY 场景（`GaussianPlyScene`）及 `GaussianPlyRenderer` 单遍融合投影、顺序 SH 求值、直出 Cholesky 与零克隆缓冲接管。
+- WASM 驻留 PLY 场景（`GaussianPlyScene`）及 `GaussianPlyRenderer` 单遍融合投影、顺序 SH 求值、直出 Cholesky 与零克隆缓冲接管，结合 `Copy` 冷错误路径（`SplatErr`）、`z <= 0` 预剔除、独立高阶 SH 栈帧与复用 `inverse_cov_2d` 将 10 万–50 万规模准备耗时进一步缩短 37%–45%。
 
 ## 待办
 

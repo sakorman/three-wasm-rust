@@ -45,6 +45,39 @@ fn valid_camera_covariance(covariance: &[f32; 6]) -> bool {
     covariance.iter().all(|value| value.is_finite()) && valid_camera_covariance_finite(covariance)
 }
 
+#[derive(Copy, Clone)]
+struct SplatErr {
+    message: &'static str,
+    index: Option<usize>,
+}
+
+impl SplatErr {
+    #[inline(always)]
+    const fn msg(message: &'static str) -> Self {
+        Self {
+            message,
+            index: None,
+        }
+    }
+
+    #[inline(always)]
+    const fn at(message: &'static str, index: usize) -> Self {
+        Self {
+            message,
+            index: Some(index),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn into_string(self) -> String {
+        match self.index {
+            Some(index) => format!("{} {index}", self.message),
+            None => self.message.into(),
+        }
+    }
+}
+
 fn finite_f32(value: f64, message: &str) -> Result<f32, String> {
     let value = value as f32;
     if value.is_finite() {
@@ -54,12 +87,22 @@ fn finite_f32(value: f64, message: &str) -> Result<f32, String> {
     }
 }
 
+#[inline(always)]
+fn finite_f32_err(value: f64, message: &'static str) -> Result<f32, SplatErr> {
+    let value = value as f32;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(SplatErr::msg(message))
+    }
+}
+
 fn sh_basis(
     degree: u32,
     center: &[f32; 3],
     camera: &[f32; 3],
     index: usize,
-) -> Result<[f64; 16], String> {
+) -> Result<[f64; 16], SplatErr> {
     let mut result = [0.; 16];
     result[0] = SH_C0;
     if degree == 0 {
@@ -74,14 +117,18 @@ fn sh_basis(
         .iter()
         .fold(0_f64, |maximum, value| maximum.max(value.abs()));
     if maximum == 0. {
-        return Err(format!(
-            "Gaussian SH camera position coincides with splat {index}"
+        return Err(SplatErr::at(
+            "Gaussian SH camera position coincides with splat",
+            index,
         ));
     }
     let unit = direction.map(|value| value / maximum);
     let length = maximum * (unit.iter().map(|value| value * value).sum::<f64>()).sqrt();
     if !length.is_finite() || length == 0. {
-        return Err(format!("Gaussian SH direction is invalid at splat {index}"));
+        return Err(SplatErr::at(
+            "Gaussian SH direction is invalid at splat",
+            index,
+        ));
     }
     let [x, y, z] = direction.map(|value| value / length);
     result[1] = -SH_C1 * y;
@@ -276,32 +323,14 @@ pub fn gaussian_covariances_from_log_scales_rotations(
     Ok(result)
 }
 
-#[inline(always)]
-fn evaluate_sh_rgb(
+#[inline(never)]
+fn evaluate_sh_rgb_higher(
     center: &[f32; 3],
     splat_coefficients: &[f32],
     degree: u32,
     camera_position: &[f32; 3],
     index: usize,
-) -> Result<[f32; 3], String> {
-    if !center.iter().all(|value| value.is_finite()) {
-        return Err(format!("Gaussian SH center is non-finite at splat {index}"));
-    }
-    if degree == 0 {
-        let mut rgb = [0_f32; 3];
-        for (channel, &coefficient) in splat_coefficients[..3].iter().enumerate() {
-            if !coefficient.is_finite() {
-                return Err(format!(
-                    "Gaussian SH coefficient is non-finite at splat {index}"
-                ));
-            }
-            rgb[channel] = finite_f32(
-                (f64::from(coefficient) * SH_C0 + 0.5).max(0.),
-                "Gaussian SH color is outside the finite f32 range",
-            )?;
-        }
-        return Ok(rgb);
-    }
+) -> Result<[f32; 3], SplatErr> {
     let coefficient_count = (degree as usize + 1).pow(2);
     let basis = sh_basis(degree, center, camera_position, index)?;
     let mut rgb = [0_f64; 3];
@@ -315,26 +344,62 @@ fn evaluate_sh_rgb(
     }
     if !rgb[0].is_finite() || !rgb[1].is_finite() || !rgb[2].is_finite() {
         if splat_coefficients.iter().any(|value| !value.is_finite()) {
-            return Err(format!(
-                "Gaussian SH coefficient is non-finite at splat {index}"
+            return Err(SplatErr::at(
+                "Gaussian SH coefficient is non-finite at splat",
+                index,
             ));
         }
-        return Err("Gaussian SH color is outside the finite f32 range".into());
+        return Err(SplatErr::msg(
+            "Gaussian SH color is outside the finite f32 range",
+        ));
     }
     Ok([
-        finite_f32(
+        finite_f32_err(
             (rgb[0] + 0.5).max(0.),
             "Gaussian SH color is outside the finite f32 range",
         )?,
-        finite_f32(
+        finite_f32_err(
             (rgb[1] + 0.5).max(0.),
             "Gaussian SH color is outside the finite f32 range",
         )?,
-        finite_f32(
+        finite_f32_err(
             (rgb[2] + 0.5).max(0.),
             "Gaussian SH color is outside the finite f32 range",
         )?,
     ])
+}
+
+#[inline(always)]
+fn evaluate_sh_rgb(
+    center: &[f32; 3],
+    splat_coefficients: &[f32],
+    degree: u32,
+    camera_position: &[f32; 3],
+    index: usize,
+) -> Result<[f32; 3], SplatErr> {
+    if !center.iter().all(|value| value.is_finite()) {
+        return Err(SplatErr::at(
+            "Gaussian SH center is non-finite at splat",
+            index,
+        ));
+    }
+    if degree == 0 {
+        let mut rgb = [0_f32; 3];
+        for (channel, &coefficient) in splat_coefficients[..3].iter().enumerate() {
+            if !coefficient.is_finite() {
+                return Err(SplatErr::at(
+                    "Gaussian SH coefficient is non-finite at splat",
+                    index,
+                ));
+            }
+            rgb[channel] = finite_f32_err(
+                (f64::from(coefficient) * SH_C0 + 0.5).max(0.),
+                "Gaussian SH color is outside the finite f32 range",
+            )?;
+        }
+        return Ok(rgb);
+    }
+    evaluate_sh_rgb_higher(center, splat_coefficients, degree, camera_position, index)
 }
 
 /// Evaluate degree-zero through degree-three RGB spherical harmonics for trained Gaussians.
@@ -381,13 +446,10 @@ pub fn gaussian_sh_colors(
         .zip(coefficients.chunks_exact(coefficient_count * 3))
         .enumerate()
     {
-        result.extend_from_slice(&evaluate_sh_rgb(
-            center,
-            splat_coefficients,
-            degree,
-            camera_position,
-            index,
-        )?);
+        result.extend_from_slice(
+            &evaluate_sh_rgb(center, splat_coefficients, degree, camera_position, index)
+                .map_err(SplatErr::into_string)?,
+        );
     }
     Ok(result)
 }
@@ -517,7 +579,7 @@ fn transform_one_splat_camera_space(
     linear: &[[f64; 3]; 3],
     translation: &[f64; 3],
     index: usize,
-) -> Result<[f32; 9], String> {
+) -> Result<[f32; 9], SplatErr> {
     let center = center.map(f64::from);
     let transformed_center = [
         (0..3)
@@ -557,39 +619,39 @@ fn transform_one_splat_camera_space(
             + m[row][2] * linear[column][2]
     };
     let output = [
-        finite_f32(
+        finite_f32_err(
             transformed_center[0],
             "transformed Gaussian center exceeds f32 range",
         )?,
-        finite_f32(
+        finite_f32_err(
             transformed_center[1],
             "transformed Gaussian center exceeds f32 range",
         )?,
-        finite_f32(
+        finite_f32_err(
             transformed_center[2],
             "transformed Gaussian center exceeds f32 range",
         )?,
-        finite_f32(
+        finite_f32_err(
             transformed_covariance(0, 0),
             "transformed Gaussian covariance exceeds f32 range",
         )?,
-        finite_f32(
+        finite_f32_err(
             transformed_covariance(0, 1),
             "transformed Gaussian covariance exceeds f32 range",
         )?,
-        finite_f32(
+        finite_f32_err(
             transformed_covariance(0, 2),
             "transformed Gaussian covariance exceeds f32 range",
         )?,
-        finite_f32(
+        finite_f32_err(
             transformed_covariance(1, 1),
             "transformed Gaussian covariance exceeds f32 range",
         )?,
-        finite_f32(
+        finite_f32_err(
             transformed_covariance(1, 2),
             "transformed Gaussian covariance exceeds f32 range",
         )?,
-        finite_f32(
+        finite_f32_err(
             transformed_covariance(2, 2),
             "transformed Gaussian covariance exceeds f32 range",
         )?,
@@ -597,8 +659,9 @@ fn transform_one_splat_camera_space(
     if !valid_camera_covariance_finite(&[
         output[3], output[4], output[5], output[6], output[7], output[8],
     ]) {
-        return Err(format!(
-            "transformed Gaussian covariance is not positive definite in f32 at splat {index}"
+        return Err(SplatErr::at(
+            "transformed Gaussian covariance is not positive definite in f32 at splat",
+            index,
         ));
     }
     Ok(output)
@@ -651,7 +714,8 @@ pub fn gaussian_transform_camera_space(
         .enumerate()
     {
         let output =
-            transform_one_splat_camera_space(center, covariance, &linear, &translation, index)?;
+            transform_one_splat_camera_space(center, covariance, &linear, &translation, index)
+                .map_err(SplatErr::into_string)?;
         result.extend_from_slice(&output);
     }
     Ok(result)
@@ -665,7 +729,7 @@ fn project_one_splat(
     px: f64,
     py: f64,
     index: usize,
-) -> Result<[f32; 6], String> {
+) -> Result<[f32; 6], SplatErr> {
     let [x, y, z] = center.map(f64::from);
     let [xx, xy, xz, yy, yz, zz] = covariance.map(f64::from);
     let inv_z = 1. / z;
@@ -676,23 +740,24 @@ fn project_one_splat(
     let c_xy = jx[0] * (jy[1] * xy + jy[2] * xz) + jx[2] * (jy[1] * yz + jy[2] * zz);
     let c_yy = jy[1] * (jy[1] * yy + jy[2] * yz) + jy[2] * (jy[1] * yz + jy[2] * zz);
     let projected = [
-        finite_f32(
+        finite_f32_err(
             fx * x * inv_z + px,
             "projected Gaussian center exceeds f32 range",
         )?,
-        finite_f32(
+        finite_f32_err(
             fy * y * inv_z + py,
             "projected Gaussian center exceeds f32 range",
         )?,
-        finite_f32(z, "Gaussian depth exceeds f32 range")?,
-        finite_f32(c_xx, "projected Gaussian covariance exceeds f32 range")?,
-        finite_f32(c_xy, "projected Gaussian covariance exceeds f32 range")?,
-        finite_f32(c_yy, "projected Gaussian covariance exceeds f32 range")?,
+        finite_f32_err(z, "Gaussian depth exceeds f32 range")?,
+        finite_f32_err(c_xx, "projected Gaussian covariance exceeds f32 range")?,
+        finite_f32_err(c_xy, "projected Gaussian covariance exceeds f32 range")?,
+        finite_f32_err(c_yy, "projected Gaussian covariance exceeds f32 range")?,
     ];
     // Check the stored precision consumed by bounds and conic inversion.
     if !valid_screen_covariance(&[projected[3], projected[4], projected[5]]) {
-        return Err(format!(
-            "projected Gaussian covariance is not positive definite in f32 at splat {index}"
+        return Err(SplatErr::at(
+            "projected Gaussian covariance is not positive definite in f32 at splat",
+            index,
         ));
     }
     Ok(projected)
@@ -756,7 +821,8 @@ pub fn gaussian_project_covariances(
         .zip(covariances.as_chunks::<6>().0)
         .enumerate()
     {
-        let projected = project_one_splat(center, covariance, fx, fy, px, py, index)?;
+        let projected = project_one_splat(center, covariance, fx, fy, px, py, index)
+            .map_err(SplatErr::into_string)?;
         result.extend_from_slice(&projected);
     }
     Ok(result)
@@ -789,29 +855,23 @@ fn validate_clip_plane(plane_normal: &[f32], plane_offset: f32) -> Result<([f64;
 }
 
 #[allow(clippy::too_many_arguments)]
-fn clip_coefficients_from_screen_covariance(
+#[inline(always)]
+fn clip_coefficients_from_inverse(
     center: &[f32; 3],
     covariance: &[f32; 6],
-    filtered_cov_2d: &[f32; 3],
+    inverse: &[f64; 3],
     fx: f64,
     fy: f64,
     normal: &[f64; 3],
     offset: f64,
     index: usize,
-) -> Result<[f32; 3], String> {
+) -> Result<[f32; 3], SplatErr> {
     let [x, y, z] = center.map(f64::from);
     let [xx, xy, xz, yy, yz, zz] = covariance.map(f64::from);
     let inv_z = 1. / z;
     let inv_z2 = inv_z * inv_z;
     let mx = [fx * inv_z, 0., -fx * x * inv_z2];
     let my = [0., fy * inv_z, -fy * y * inv_z2];
-    let covariance_2d = filtered_cov_2d.map(f64::from);
-    let determinant = covariance_2d[0] * covariance_2d[2] - covariance_2d[1] * covariance_2d[1];
-    let inverse = [
-        covariance_2d[2] / determinant,
-        -covariance_2d[1] / determinant,
-        covariance_2d[0] / determinant,
-    ];
     let sigma_normal = [
         xx * normal[0] + xy * normal[1] + xz * normal[2],
         xy * normal[0] + yy * normal[1] + yz * normal[2],
@@ -832,7 +892,10 @@ fn clip_coefficients_from_screen_covariance(
         .sum::<f64>();
     let conditional_variance = variance - b[0] * inverse_b[0] - b[1] * inverse_b[1];
     if !conditional_variance.is_finite() || !variance.is_finite() || variance <= 0. {
-        return Err(format!("invalid Gaussian clip variance at splat {index}"));
+        return Err(SplatErr::at(
+            "invalid Gaussian clip variance at splat",
+            index,
+        ));
     }
     // The affine conditional distribution can degenerate when a plane coordinate
     // is determined by screen position. Scale the floor by the marginal variance
@@ -840,19 +903,40 @@ fn clip_coefficients_from_screen_covariance(
     let standard_deviation = conditional_variance.max(variance * 1e-8).sqrt();
     let signed_distance = offset - (normal[0] * x + normal[1] * y + normal[2] * z);
     Ok([
-        finite_f32(
+        finite_f32_err(
             inverse_b[0] / standard_deviation,
             "Gaussian clip coefficient exceeds f32 range",
         )?,
-        finite_f32(
+        finite_f32_err(
             inverse_b[1] / standard_deviation,
             "Gaussian clip coefficient exceeds f32 range",
         )?,
-        finite_f32(
+        finite_f32_err(
             signed_distance / standard_deviation,
             "Gaussian clip coefficient exceeds f32 range",
         )?,
     ])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clip_coefficients_from_screen_covariance(
+    center: &[f32; 3],
+    covariance: &[f32; 6],
+    filtered_cov_2d: &[f32; 3],
+    fx: f64,
+    fy: f64,
+    normal: &[f64; 3],
+    offset: f64,
+    index: usize,
+) -> Result<[f32; 3], SplatErr> {
+    let covariance_2d = filtered_cov_2d.map(f64::from);
+    let determinant = covariance_2d[0] * covariance_2d[2] - covariance_2d[1] * covariance_2d[1];
+    let inverse = [
+        covariance_2d[2] / determinant,
+        -covariance_2d[1] / determinant,
+        covariance_2d[0] / determinant,
+    ];
+    clip_coefficients_from_inverse(center, covariance, &inverse, fx, fy, normal, offset, index)
 }
 
 /// Build affine-EWA half-space clipping coefficients for screen-space Gaussian shaders.
@@ -989,7 +1073,8 @@ pub fn gaussian_filtered_halfspace_clip_coefficients(
             &normal,
             offset,
             index,
-        )?;
+        )
+        .map_err(SplatErr::into_string)?;
         result.extend_from_slice(&coeffs);
     }
     Ok(result)
@@ -1001,36 +1086,38 @@ fn filter_one_screen_covariance(
     filter_variance: f32,
     variance: f64,
     index: usize,
-) -> Result<[f32; 4], String> {
+) -> Result<[f32; 4], SplatErr> {
     if filter_variance == 0. {
         return Ok([covariance[0], covariance[1], covariance[2], opacity]);
     }
     let [xx, xy, yy] = covariance.map(f64::from);
     let filtered = [
-        finite_f32(
+        finite_f32_err(
             xx + variance,
             "filtered Gaussian covariance exceeds f32 range",
         )?,
         covariance[1],
-        finite_f32(
+        finite_f32_err(
             yy + variance,
             "filtered Gaussian covariance exceeds f32 range",
         )?,
     ];
     if !valid_screen_covariance(&filtered) {
-        return Err(format!(
-            "filtered Gaussian covariance is not positive definite in f32 at splat {index}"
+        return Err(SplatErr::at(
+            "filtered Gaussian covariance is not positive definite in f32 at splat",
+            index,
         ));
     }
     let determinant = xx * yy - xy * xy;
     let filtered_determinant = f64::from(filtered[0]) * f64::from(filtered[2]) - xy * xy;
-    let compensated = finite_f32(
+    let compensated = finite_f32_err(
         f64::from(opacity) * (determinant / filtered_determinant).sqrt(),
         "filtered Gaussian opacity exceeds f32 range",
     )?;
     if !(0. ..=1.).contains(&compensated) {
-        return Err(format!(
-            "filtered Gaussian opacity is invalid at splat {index}"
+        return Err(SplatErr::at(
+            "filtered Gaussian opacity is invalid at splat",
+            index,
         ));
     }
     Ok([filtered[0], filtered[1], filtered[2], compensated])
@@ -1070,7 +1157,8 @@ pub fn gaussian_filter_screen_covariances(
     let mut result = Vec::with_capacity(opacities.len() * 4);
     for (index, (covariance, &opacity)) in covariances.iter().zip(opacities).enumerate() {
         let filtered =
-            filter_one_screen_covariance(covariance, opacity, filter_variance, variance, index)?;
+            filter_one_screen_covariance(covariance, opacity, filter_variance, variance, index)
+                .map_err(SplatErr::into_string)?;
         result.extend_from_slice(&filtered);
     }
     Ok(result)
@@ -1987,7 +2075,8 @@ fn prepare_supported_raster<'a>(
             px,
             py,
             local,
-        )?;
+        )
+        .map_err(SplatErr::into_string)?;
         cand_screen_centers.extend_from_slice(&[projected[0], projected[1]]);
         cand_depths.push(projected[2]);
         cand_screen_covs.extend_from_slice(&[projected[3], projected[4], projected[5]]);
@@ -2010,7 +2099,8 @@ fn prepare_supported_raster<'a>(
             filter_variance,
             variance,
             local,
-        )?;
+        )
+        .map_err(SplatErr::into_string)?;
         let cov_2d = [filtered[0], filtered[1], filtered[2]];
         let filtered_opacity = filtered[3];
         cand_filtered_covs.extend_from_slice(&cov_2d);
@@ -2045,7 +2135,8 @@ fn prepare_supported_raster<'a>(
                 &normal,
                 offset,
                 vis_index,
-            )?;
+            )
+            .map_err(SplatErr::into_string)?;
             clips.extend_from_slice(&coeffs);
         }
         Some(clips)
@@ -2326,7 +2417,8 @@ pub fn gaussian_prepare_ply_raster(
         .enumerate()
     {
         let transformed =
-            transform_one_splat_camera_space(center, covariance, &linear, &translation, index)?;
+            transform_one_splat_camera_space(center, covariance, &linear, &translation, index)
+                .map_err(SplatErr::into_string)?;
         if opacity < cutoff || transformed[2] <= 0. {
             continue;
         }
@@ -2419,31 +2511,49 @@ pub struct GaussianPlyScene {
 }
 
 #[inline(always)]
-fn conic_from_cov_2d(cov_2d: &[f32; 3], index: usize) -> Result<[f32; 3], String> {
+fn conic_and_inverse_from_cov_2d(
+    cov_2d: &[f32; 3],
+    index: usize,
+) -> Result<([f32; 3], [f64; 3]), SplatErr> {
     let xx = f64::from(cov_2d[0]);
     let xy = f64::from(cov_2d[1]);
     let yy = f64::from(cov_2d[2]);
     let det = xx * yy - xy * xy;
     if !det.is_finite() || xx <= 0. || yy <= 0. || det <= 0. {
-        return Err(format!(
-            "Prepared Gaussian covariance is not positive definite at index {index}"
+        return Err(SplatErr::at(
+            "Prepared Gaussian covariance is not positive definite at index",
+            index,
         ));
     }
-    let conic_xx = (yy / det) as f32;
-    let conic_xy = (-xy / det) as f32;
-    let conic_yy = (xx / det) as f32;
+    let inv_xx = yy / det;
+    let inv_xy = -xy / det;
+    let inv_yy = xx / det;
+    let conic_xx = inv_xx as f32;
+    let conic_xy = inv_xy as f32;
+    let conic_yy = inv_yy as f32;
     if !conic_xx.is_finite() || !conic_xy.is_finite() || !conic_yy.is_finite() {
-        return Err(format!("Gaussian conic exceeds f32 range at index {index}"));
+        return Err(SplatErr::at(
+            "Gaussian conic exceeds f32 range at index",
+            index,
+        ));
     }
     if conic_xx <= 0.
         || conic_yy <= 0.
         || f64::from(conic_xx) * f64::from(conic_yy) - f64::from(conic_xy).powi(2) <= 0.
     {
-        return Err(format!(
-            "Gaussian conic is not positive definite after f32 rounding at index {index}"
+        return Err(SplatErr::at(
+            "Gaussian conic is not positive definite after f32 rounding at index",
+            index,
         ));
     }
-    Ok([conic_xx, conic_xy, conic_yy])
+    Ok(([conic_xx, conic_xy, conic_yy], [inv_xx, inv_xy, inv_yy]))
+}
+
+#[cfg(test)]
+fn conic_from_cov_2d(cov_2d: &[f32; 3], index: usize) -> Result<[f32; 3], String> {
+    conic_and_inverse_from_cov_2d(cov_2d, index)
+        .map(|(conic, _)| conic)
+        .map_err(SplatErr::into_string)
 }
 
 #[inline(always)]
@@ -2673,7 +2783,6 @@ impl GaussianPlyScene {
             None
         };
 
-        let sh_stride = (self.sh_degree as usize + 1).pow(2) * 3;
         let near_f64 = f64::from(near);
         let far_f64 = f64::from(far);
         let fx = f64::from(focal_x);
@@ -2682,22 +2791,127 @@ impl GaussianPlyScene {
         let py = f64::from(principal_y);
         let variance = f64::from(filter_variance);
 
+        self.fill_ply_candidates(
+            &linear,
+            &translation,
+            camera_position,
+            cutoff,
+            fx,
+            fy,
+            px,
+            py,
+            near_f64,
+            far_f64,
+            width,
+            height,
+            filter_variance,
+            variance,
+            clip_plane.as_ref(),
+            encode_cholesky,
+        )
+        .map_err(SplatErr::into_string)?;
+
+        let out_count = self.cand_depths.len();
+        self.indexed.clear();
+        self.indexed.extend(0..out_count as u32);
+        let use_scratch = stable_descending_depth_order_in_place(
+            &self.cand_depths,
+            &mut self.indexed,
+            &mut self.sort_scratch,
+        );
+        let sorted_positions = if use_scratch {
+            &self.sort_scratch.ids[..out_count]
+        } else {
+            &self.indexed[..out_count]
+        };
+
+        let mut splat_data = vec![0_f32; out_count * STRIDE];
+        let mut original_ids = Vec::with_capacity(out_count);
+        for (&pos, dst_rec) in sorted_positions
+            .iter()
+            .zip(splat_data.as_chunks_mut::<STRIDE>().0)
+        {
+            let pos = pos as usize;
+            original_ids.push(self.cand_orig_ids[pos]);
+            *dst_rec = self.cand_records[pos];
+        }
+
+        let (tile_columns, tile_rows, tiles_packed) = if tile_size != 0. {
+            let (columns, rows, packed) = bin_tile_bounds_with_scratch(
+                out_count,
+                |index| index as u32,
+                |index, _| {
+                    let rec = index * STRIDE;
+                    (
+                        [splat_data[rec], splat_data[rec + 1]],
+                        [splat_data[rec + 2], splat_data[rec + 3]],
+                    )
+                },
+                width,
+                height,
+                tile_size,
+                &mut self.tile_scratch,
+            )?;
+            (columns, rows, Some(packed))
+        } else {
+            (0, 0, None)
+        };
+
+        Ok(GaussianPreparedUpload {
+            splat_data,
+            original_ids,
+            tiles_packed,
+            tile_columns,
+            tile_rows,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_ply_candidates(
+        &mut self,
+        linear: &[[f64; 3]; 3],
+        translation: &[f64; 3],
+        camera_position: &[f32; 3],
+        cutoff: f32,
+        fx: f64,
+        fy: f64,
+        px: f64,
+        py: f64,
+        near_f64: f64,
+        far_f64: f64,
+        width: f64,
+        height: f64,
+        filter_variance: f32,
+        variance: f64,
+        clip_plane: Option<&([f64; 3], f64)>,
+        encode_cholesky: bool,
+    ) -> Result<(), SplatErr> {
+        let sh_degree = self.sh_degree;
+        let sh_stride = (sh_degree as usize + 1).pow(2) * 3;
         self.cand_depths.clear();
         self.cand_orig_ids.clear();
         self.cand_records.clear();
 
-        for (index, ((center, covariance), &opacity)) in self
-            .centers
-            .iter()
-            .zip(&self.covariances)
-            .zip(&self.opacities)
-            .enumerate()
+        let centers = &self.centers;
+        let covariances = &self.covariances;
+        let opacities = &self.opacities;
+        let sh_coefficients = &self.sh_coefficients;
+
+        for (index, ((center, covariance), &opacity)) in
+            centers.iter().zip(covariances).zip(opacities).enumerate()
         {
             if opacity < cutoff {
                 continue;
             }
+            let z_cam = linear[2][0] * f64::from(center[0])
+                + linear[2][1] * f64::from(center[1])
+                + linear[2][2] * f64::from(center[2])
+                + translation[2];
+            if !(z_cam > 0. && (z_cam as f32) > 0.) {
+                continue;
+            }
             let transformed =
-                transform_one_splat_camera_space(center, covariance, &linear, &translation, index)?;
+                transform_one_splat_camera_space(center, covariance, linear, translation, index)?;
             if transformed[2] <= 0. {
                 continue;
             }
@@ -2739,18 +2953,18 @@ impl GaussianPlyScene {
                 continue;
             }
             let vis_hint = self.cand_orig_ids.len();
-            let conic = conic_from_cov_2d(&cov_2d, vis_hint)?;
+            let (conic, inverse_cov_2d) = conic_and_inverse_from_cov_2d(&cov_2d, vis_hint)?;
             let encoded_conic = if encode_cholesky {
                 cholesky_from_conic(conic)
             } else {
                 conic
             };
-            let (clip_x, clip_y, clip_z, clip_enabled) = if let Some((normal, offset)) = &clip_plane
+            let (clip_x, clip_y, clip_z, clip_enabled) = if let Some((normal, offset)) = clip_plane
             {
-                let coeffs = clip_coefficients_from_screen_covariance(
+                let coeffs = clip_coefficients_from_inverse(
                     &center_cam,
                     &cov_cam,
-                    &cov_2d,
+                    &inverse_cov_2d,
                     fx,
                     fy,
                     normal,
@@ -2764,8 +2978,8 @@ impl GaussianPlyScene {
             let sh_start = index * sh_stride;
             let rgb = evaluate_sh_rgb(
                 center,
-                &self.sh_coefficients[sh_start..sh_start + sh_stride],
-                self.sh_degree,
+                &sh_coefficients[sh_start..sh_start + sh_stride],
+                sh_degree,
                 camera_position,
                 vis_hint,
             )?;
@@ -2789,57 +3003,7 @@ impl GaussianPlyScene {
                 rgb[2],
             ]);
         }
-
-        let out_count = self.cand_depths.len();
-        self.indexed.clear();
-        self.indexed.extend(0..out_count as u32);
-        let use_scratch = stable_descending_depth_order_in_place(
-            &self.cand_depths,
-            &mut self.indexed,
-            &mut self.sort_scratch,
-        );
-        let sorted_positions = if use_scratch {
-            &self.sort_scratch.ids[..out_count]
-        } else {
-            &self.indexed[..out_count]
-        };
-
-        let mut splat_data = Vec::with_capacity(out_count * STRIDE);
-        let mut original_ids = Vec::with_capacity(out_count);
-        for &pos in sorted_positions {
-            let pos = pos as usize;
-            original_ids.push(self.cand_orig_ids[pos]);
-            splat_data.extend_from_slice(&self.cand_records[pos]);
-        }
-
-        let (tile_columns, tile_rows, tiles_packed) = if tile_size != 0. {
-            let (columns, rows, packed) = bin_tile_bounds_with_scratch(
-                out_count,
-                |index| index as u32,
-                |index, _| {
-                    let rec = index * STRIDE;
-                    (
-                        [splat_data[rec], splat_data[rec + 1]],
-                        [splat_data[rec + 2], splat_data[rec + 3]],
-                    )
-                },
-                width,
-                height,
-                tile_size,
-                &mut self.tile_scratch,
-            )?;
-            (columns, rows, Some(packed))
-        } else {
-            (0, 0, None)
-        };
-
-        Ok(GaussianPreparedUpload {
-            splat_data,
-            original_ids,
-            tiles_packed,
-            tile_columns,
-            tile_rows,
-        })
+        Ok(())
     }
 }
 
@@ -4591,6 +4755,31 @@ mod tests {
                     assert_eq!(crec[4..7], cholesky_from_conic(conic));
                     assert_eq!(crec[7..15], qrec[7..15]);
                 }
+            }
+
+            if sh_degree > 0 {
+                let err = scene
+                    .prepare_upload(
+                        &IDENTITY,
+                        &[centers[0], centers[1], centers[2]],
+                        0.01,
+                        200.,
+                        200.,
+                        100.,
+                        100.,
+                        0.1,
+                        20.,
+                        200.,
+                        200.,
+                        0.3,
+                        false,
+                        &[],
+                        0.0,
+                        0.0,
+                    )
+                    .err()
+                    .unwrap();
+                assert!(err.contains("Gaussian SH camera position coincides with splat"));
             }
         }
     }

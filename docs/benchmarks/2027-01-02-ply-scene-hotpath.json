@@ -1,0 +1,94 @@
+{
+  "baselineCommit": "604b5b25d498d26d7707688f9b20200c7e4ade43",
+  "baselineWasmSha256": "45e222dfb7302866d165dee1717f0f076d8c29db5a48de1356718b6085a05c06",
+  "currentWasmSha256": "ef20d6d8f38db9278fff044c3e568732b11772ed7e74a51bc18e23fc1d3258c3",
+  "node": "v20.20.2",
+  "platform": "darwin",
+  "arch": "arm64",
+  "cpu": "Apple M5",
+  "warmup": 3,
+  "rounds": 11,
+  "scope": "GaussianPlyScene.prepare_cholesky_upload + take_splat_data/original_ids/tiles_packed (512x320, 32px tiles, half-space clip). Compares 604b5b2 against SplatErr copy error path, split SH0/SH1-3 stack frames, z<=0 pre-cull, shared inverse_cov_2d for clip coefficients, and fixed-chunk gather.",
+  "results": [
+    {
+      "count": 100000,
+      "shDegree": 3,
+      "behindCameraPct": 0,
+      "retained": 90000,
+      "tileReferences": 143308,
+      "identicalBytes": true,
+      "baselineMedianMs": 23.311,
+      "currentMedianMs": 14.625,
+      "speedupRatio": 1.59,
+      "reductionPct": -37.3,
+      "baselineIqrMs": [
+        22.79,
+        23.99
+      ],
+      "currentIqrMs": [
+        13.95,
+        14.86
+      ]
+    },
+    {
+      "count": 500000,
+      "shDegree": 0,
+      "behindCameraPct": 0,
+      "retained": 450000,
+      "tileReferences": 716443,
+      "identicalBytes": true,
+      "baselineMedianMs": 135.08,
+      "currentMedianMs": 84.506,
+      "speedupRatio": 1.6,
+      "reductionPct": -37.4,
+      "baselineIqrMs": [
+        120.57,
+        153.39
+      ],
+      "currentIqrMs": [
+        69.72,
+        87.63
+      ]
+    },
+    {
+      "count": 500000,
+      "shDegree": 3,
+      "behindCameraPct": 0,
+      "retained": 450000,
+      "tileReferences": 716443,
+      "identicalBytes": true,
+      "baselineMedianMs": 94.724,
+      "currentMedianMs": 54.963,
+      "speedupRatio": 1.72,
+      "reductionPct": -42,
+      "baselineIqrMs": [
+        91.88,
+        99.52
+      ],
+      "currentIqrMs": [
+        53.44,
+        55.15
+      ]
+    },
+    {
+      "count": 500000,
+      "shDegree": 3,
+      "behindCameraPct": 50,
+      "retained": 225000,
+      "tileReferences": 358170,
+      "identicalBytes": true,
+      "baselineMedianMs": 48.36,
+      "currentMedianMs": 26.813,
+      "speedupRatio": 1.8,
+      "reductionPct": -44.6,
+      "baselineIqrMs": [
+        48.11,
+        49.48
+      ],
+      "currentIqrMs": [
+        26.44,
+        27.72
+      ]
+    }
+  ]
+}
